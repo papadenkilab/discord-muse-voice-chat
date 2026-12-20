@@ -514,7 +514,7 @@ class Config:
                 "worker として扱います")
             self.stt_location = "worker"
         self.stt_engine = pick("STT_ENGINE", "stt_engine", "sensevoice").lower()
-        if self.stt_engine not in ("sensevoice", "whisper"):
+        if self.stt_engine not in ("sensevoice", "whisper", "haas"):
             log(f"stt_engine={self.stt_engine!r} は不正なため "
                 "sensevoice として扱います")
             self.stt_engine = "sensevoice"
@@ -525,6 +525,19 @@ class Config:
         self.sensevoice_dir = pick(
             "SENSEVOICE_MODEL_DIR", "sensevoice_model_dir",
             str(BASE_DIR / "models" / "sensevoice-model"))
+        # Haas-ja-v1.5 (speech.cpp、intended対応)。ワーカーCPUが
+        # AVX2必須のため、AVXなしHAホストではこちらが本命
+        self.haas_dir = pick(
+            "HAAS_MODEL_DIR", "haas_model_dir",
+            str(BASE_DIR / "models" / "haas-model"))
+        self.haas_quant = pick(
+            "HAAS_QUANT", "haas_quant", "q4_k").lower()
+        if self.haas_quant not in ("q8_0", "q6_k", "q5_k", "q4_k"):
+            self.haas_quant = "q4_k"
+        self.haas_mode = pick(
+            "HAAS_MODE", "haas_mode", "intended").lower()
+        if self.haas_mode not in ("intended", "verbatim"):
+            self.haas_mode = "intended"
         self.reply_provider = pick(
             "REPLY_PROVIDER", "reply_provider", "muse").lower()
         if self.reply_provider not in ("muse", "echo"):
@@ -2765,6 +2778,9 @@ class HybridWorker:
             engine = self.stt_loader(
                 cfg.stt_engine, cfg.whisper_model, cfg.whisper_dir,
                 cfg.sensevoice_dir,
+                getattr(cfg, "haas_dir", "models/haas-model"),
+                getattr(cfg, "haas_quant", "q4_k"),
+                getattr(cfg, "haas_mode", "intended"),
             )
             return engine, time.monotonic() - t0
 
@@ -3009,6 +3025,9 @@ class HybridWorker:
             engine = self.stt_loader(
                 cfg.stt_engine, cfg.whisper_model, cfg.whisper_dir,
                 cfg.sensevoice_dir,
+                getattr(cfg, "haas_dir", "models/haas-model"),
+                getattr(cfg, "haas_quant", "q4_k"),
+                getattr(cfg, "haas_mode", "intended"),
             )
         except Exception:
             self.stt_engine = None

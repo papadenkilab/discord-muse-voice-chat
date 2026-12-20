@@ -1568,3 +1568,33 @@ def test_transcript_post_success():
     assert got["text"] == "こんにちは。"
     assert got["stt_engine"] == "sensevoice"
     assert "42" in bot._session_utterance_ids
+
+
+def test_select_speech_binary_avx2_official():
+    binary, reason = stt.select_speech_binary(
+        {"avx2", "fma", "f16c", "sse4_2"}, exists=lambda p: True)
+    assert binary == stt.SPEECH_BIN_AVX2
+    assert "公式" in reason
+
+
+def test_select_speech_binary_j4205_sse42():
+    # Pentium J4205 (Apollo Lake): SSE4.2まで、AVX/AVX2なし
+    binary, reason = stt.select_speech_binary(
+        {"sse4_2", "ssse3", "sse4_1"}, exists=lambda p: True)
+    assert binary == stt.SPEECH_BIN_SSE42
+    assert "SSE4.2" in reason
+
+
+def test_select_speech_binary_none_raises():
+    try:
+        stt.select_speech_binary({"sse4_2"}, exists=lambda p: False)
+    except RuntimeError as e:
+        assert "speech.cpp" in str(e)
+    else:
+        raise AssertionError("RuntimeError expected")
+
+
+def test_cpu_flags_parse():
+    flags = stt.cpu_flags(
+        "processor\t: 0\nflags\t\t: fpu sse4_2 ssse3\n")
+    assert flags == {"fpu", "sse4_2", "ssse3"}

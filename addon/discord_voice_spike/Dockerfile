@@ -1,3 +1,37 @@
+# speech.cpp SSE4.2ビルド: 公式バイナリは AVX2/FMA/F16C 必須
+# (Haswell以降) のため、Pentium J4205 (Apollo Lake、SSE4.2まで) 等の
+# AVXなしCPUでは不正命令で落ちる。同じ v0.20.0 ソースを
+# GGML_NATIVE=OFF + SSE4.2のみでビルドして併載し、起動時に
+# CPUフラグで公式/SSE4.2を切り替える (stt.py select_speech_binary)。
+# amd64 のみ。ビルドはイメージ構築時に1回だけ (レイヤーキャッシュあり)
+FROM python:3.12-slim AS speech-sse42-builder
+ARG TARGETARCH
+RUN set -eu; \
+    mkdir -p /out; \
+    if [ "$TARGETARCH" = "amd64" ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends \
+        gcc g++ cmake make git ca-certificates; \
+      rm -rf /var/lib/apt/lists/*; \
+      git clone --depth 1 --branch v0.20.0 \
+        https://github.com/nyosegawa/speech.cpp.git /src; \
+      cd /src; \
+      test "$(git rev-parse HEAD)" = \
+        "f1e4765a8d2d4c73f5393df331561af8be32b3f4"; \
+      git submodule update --init --depth 1 ggml; \
+      test "$(git -C ggml rev-parse HEAD)" = \
+        "2e0321200c448d94b3528ff69e432125967a8430"; \
+      cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_NATIVE=OFF -DGGML_SSE42=ON \
+        -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_BMI2=OFF \
+        -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_CCACHE=OFF; \
+      cmake --build build -j "$(nproc)" --target speech-cli; \
+      install -m 0755 build/speech /out/speech-sse42; \
+      /out/speech-sse42 --version; \
+    else \
+      echo "speech-sse42: $TARGETARCH ではビルドしません"; \
+    fi
+
 FROM node:22-slim AS node
 FROM python:3.12-slim
 
@@ -9,7 +43,7 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 # ffmpeg: edge-tts の mp3 を再生するのに必要 (irodori は wav なので不要だが代替用)。
 # curl/ca-certificates: irodori-cpu バイナリの取得用。
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libopus0 ffmpeg curl ca-certificates \
+ && apt-get install -y --no-install-recommends libopus0 libgomp1 ffmpeg curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # irodori-cpu: 公式リリース v0.2.0 をバージョン固定で取得し、SHA256 で検証する。
@@ -30,8 +64,10 @@ RUN set -eu; \
     /usr/local/bin/irodori-cpu --version
 
 # speech.cpp: Haas-ja-v1.5 (stt_engine=haas、intended対応) 用。
-# 公式バイナリは linux x64 のみのため amd64 だけ同梱する
-# (aarch64 では Haas 選択時に起動ログで案内し音声送信へ倒す)。
+# 公式バイナリ (AVX2/FMA/F16C必須) は linux x64 のみのため amd64
+# だけ同梱し、AVXなしCPU向けに上のステージでビルドした
+# speech-sse42 も併載する (aarch64 では Haas 選択時に起動ログで
+# 案内し音声送信へ倒す)。
 # SHA256 は公式リリース v0.20.0 の digest と一致確認済み
 RUN set -eu; \
     if [ "$TARGETARCH" = "amd64" ]; then \
@@ -44,6 +80,12 @@ RUN set -eu; \
       /usr/local/bin/speech --version; \
     else \
       echo "speech.cpp: $TARGETARCH 向けバイナリが無いため同梱しません (Haas不可)"; \
+    fi
+COPY --from=speech-sse42-builder /out/ /usr/local/bin/
+RUN set -eu; \
+    if [ "$TARGETARCH" = "amd64" ]; then \
+      chmod 0755 /usr/local/bin/speech-sse42; \
+      /usr/local/bin/speech-sse42 --version; \
     fi
 
 WORKDIR /app

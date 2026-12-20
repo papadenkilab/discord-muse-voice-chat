@@ -451,8 +451,12 @@ def load_engine(stt_engine: str, whisper_model: str, whisper_dir: str,
 # ---------------------------------------------------------------------------
 # sherpa-onnx int8変換 (sakurasui) は decoder が verbatim 固定のため、
 # フィラー除去 intended を使うには speech.cpp GGUF が必要。speech.cpp
-# 公式バイナリは linux x64 のみ (arm64なし) のため、aarch64 では
-# 起動時に明示エラーにして呼び出し側で音声送信へ倒す。
+# 公式バイナリは linux x64 のみ (arm64なし) で、かつ AVX2/FMA/F16C
+# 必須 (Haswell以降)。Pentium J4205 (Apollo Lake、SSE4.2まで) 等の
+# AVXなしCPUでは不正命令で落ちるため、イメージには公式バイナリに
+# 加えて SSE4.2 のみでソースビルドした speech-sse42 を同梱し、
+# CPUフラグで切り替える。aarch64 では起動時に明示エラーにして
+# 呼び出し側で音声送信へ倒す。
 HAAS_REPO = "sakasegawa/Haas-ja-v1.5-GGUF"
 HAAS_REVISION = "ddee7137f2df76c246607664c136d2a29aba30a2"
 HAAS_FILES = {
@@ -466,6 +470,50 @@ HAAS_FILES = {
              "7b3070e07c37450d1d66a9bf90d7edb7d753e653aa2f40038f57bb9fed594daf"),
 }
 HAAS_DOWNLOAD_DEADLINE_SECONDS = 3600.0
+
+SPEECH_BIN_AVX2 = "/usr/local/bin/speech"
+SPEECH_BIN_SSE42 = "/usr/local/bin/speech-sse42"
+
+
+def cpu_flags(cpuinfo_text: str | None = None) -> set[str]:
+    """Linux /proc/cpuinfo の flags を集合で返す (読めなければ空)。"""
+    if cpuinfo_text is None:
+        try:
+            cpuinfo_text = Path("/proc/cpuinfo").read_text(
+                encoding="utf-8", errors="ignore")
+        except OSError:
+            return set()
+    for line in cpuinfo_text.splitlines():
+        if line.startswith("flags"):
+            return set(line.split(":", 1)[1].split())
+    return set()
+
+
+def select_speech_binary(flags: set[str] | None = None,
+                         exists=None) -> tuple[str, str]:
+    """CPUに合う speech バイナリと選択理由を返す。
+
+    公式バイナリは AVX2/FMA/F16C 必須。揃わないCPU (J4205等) では
+    SSE4.2 ビルドを使う。どちらも無ければ明示エラーにする
+    (不正命令で落ちるより、呼び出し側の音声フォールバックへ倒す)。
+    """
+    if flags is None:
+        flags = cpu_flags()
+    if exists is None:
+        exists = lambda p: Path(p).is_file()  # noqa: E731
+    if {"avx2", "fma", "f16c"} <= flags and exists(SPEECH_BIN_AVX2):
+        return SPEECH_BIN_AVX2, "AVX2/FMA/F16Cあり: 公式バイナリ"
+    if exists(SPEECH_BIN_SSE42):
+        missing = sorted({"avx2", "fma", "f16c"} - flags)
+        reason = ("AVX2/FMA/F16C不足 (" + ",".join(missing) + ")"
+                  if missing else "公式バイナリなし")
+        return SPEECH_BIN_SSE42, f"{reason}: SSE4.2ビルド"
+    raise RuntimeError(
+        "このCPUで動く speech.cpp バイナリがありません "
+        f"(flags不足: {sorted({'avx2', 'fma', 'f16c'} - flags)}、"
+        "SSE4.2ビルドも未同梱)。stt_engine を sensevoice/whisper "
+        "にするか、stt_location=worker にしてください")
+
 
 
 def ensure_haas_model(model_dir: str | Path, quant: str) -> Path:
@@ -553,8 +601,16 @@ class HaasEngine(_TranscribeDeadline):
                 "stt_engine を sensevoice/whisper にするか、"
                 "stt_location=worker にしてください")
         path = ensure_haas_model(model_dir, quant)
-        binary = speech_bin or os.environ.get(
-            "SPEECH_BIN", "/usr/local/bin/speech")
+        if speech_bin or os.environ.get("SPEECH_BIN"):
+            binary = speech_bin or os.environ["SPEECH_BIN"]
+            binary_reason = "SPEECH_BIN指定"
+        elif popen is not None:
+            # テスト用差し替え時は実バイナリの有無を見ない
+            binary, binary_reason = SPEECH_BIN_AVX2, "テスト用"
+        else:
+            binary, binary_reason = select_speech_binary()
+        print(f"[stt] speech.cppバイナリ: {binary} ({binary_reason})",
+              flush=True)
         threads = max(1, min(4, os.cpu_count() or 2))
         print(
             f"[stt] Haas-ja-v1.5 ({quant}/{mode}) を読み込み中 "

@@ -79,7 +79,7 @@ Silero判定（発話区切りと共有する1モデル）も要求し、非音�
 | `sensevoice`（既定） | 約1秒（返答まで5〜7.5秒、うちTTSが4〜6秒） | 良好 | SenseVoice int8。初回にモデル約156MBをダウンロード |
 | `whisper` + `small` | 12〜24秒（返答まで17〜29秒） | そこそこ | 遅すぎて会話にならない |
 | `whisper` + `base` | 約4秒（返答まで約9秒） | 微妙（早口が崩れる） | |
-| `haas` | 要実測（VM・q4_kで6.7秒音声を約2.1秒） | Haas-ja-v1.5（CER約5.1%公称） | speech.cpp GGUF。`haas_mode: intended`（既定）でフィラー除去、`verbatim` で発話どおり。初回にモデル379〜684MBをダウンロード（SHA256検証）。**amd64のみ**（speech.cpp公式バイナリにarm64版なし。aarch64では音声送信へフォールバック） |
+| `haas` | 要実測（VM・q4_kで6.7秒音声を約2.1秒） | Haas-ja-v1.5（CER約5.1%公称） | speech.cpp GGUF。`haas_mode: intended`（既定）でフィラー除去、`verbatim` で発話どおり。初回にモデル379〜684MBをダウンロード（SHA256検証）。**amd64のみ**（speech.cpp公式バイナリにarm64版なし。aarch64では音声送信へフォールバック）。公式バイナリはAVX2/FMA/F16C必須のため、AVXなしCPU（Pentium J4205等）では同梱のSSE4.2ビルドを自動選択（0.1.8以降、AVX2版より遅め。J4205級では `haas_quant: q4_k` から測定推奨） |
 
 SenseVoice のモデル取得に失敗した場合は、自動で whisper に切り替えず
 エラーで止まります（原因が隠れるため）。ログを確認してください。
