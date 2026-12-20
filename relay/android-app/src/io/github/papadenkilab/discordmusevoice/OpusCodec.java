@@ -244,10 +244,16 @@ final class OpusCodec {
                     MediaFormat outFormat = codec.getOutputFormat();
                     ByteBuffer csd0 = outFormat.getByteBuffer("csd-0");
                     if (csd0 != null && csd0.remaining() >= 19) {
-                        opusHead = new byte[csd0.remaining()];
-                        csd0.get(opusHead);
-                        preSkip = (opusHead[10] & 0xFF)
-                                | ((opusHead[11] & 0xFF) << 8);
+                        byte[] rawCsd0 = new byte[csd0.remaining()];
+                        csd0.get(rawCsd0);
+                        // 端末によってはcsd-0がAOPUSHDR形式。そのまま
+                        // Oggへ入れるとffmpegで開けないため、素の
+                        // OpusHeadを取り出してから使う。
+                        opusHead = OggOpusMuxer.normalizeOpusHead(rawCsd0);
+                        if (opusHead != null) {
+                            preSkip = (opusHead[10] & 0xFF)
+                                    | ((opusHead[11] & 0xFF) << 8);
+                        }
                     }
                     continue;
                 }

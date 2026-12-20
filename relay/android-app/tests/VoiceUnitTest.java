@@ -628,6 +628,26 @@ public class VoiceUnitTest {
         check("ogg mux pages", pages == 5 && pos == ogg.length);
         check("ogg mux crc", crcOk);
         check("ogg mux eos on last page", eos);
+        // csd-0正規化: 素のOpusHeadはそのまま、AOPUSHDR形式は
+        // 埋め込まれたOpusHeadだけを取り出す
+        byte[] plainHead = OggOpusMuxer.opusHead16kMono(312);
+        check("normalize plain head",
+                Arrays.equals(
+                        OggOpusMuxer.normalizeOpusHead(plainHead),
+                        plainHead));
+        byte[] androidCsd0 = new byte[16 + plainHead.length + 3 + 48];
+        System.arraycopy("AOPUSHDR".getBytes(StandardCharsets.US_ASCII),
+                0, androidCsd0, 0, 8);
+        androidCsd0[8] = (byte) (plainHead.length + 3);
+        System.arraycopy(plainHead, 0, androidCsd0, 16,
+                plainHead.length);
+        check("normalize AOPUSHDR head",
+                Arrays.equals(
+                        OggOpusMuxer.normalizeOpusHead(androidCsd0),
+                        plainHead));
+        check("normalize garbage null",
+                OggOpusMuxer.normalizeOpusHead(new byte[32]) == null
+                        && OggOpusMuxer.normalizeOpusHead(null) == null);
         check("ogg mux empty packets null",
                 OggOpusMuxer.mux(OggOpusMuxer.opusHead16kMono(0),
                         new java.util.ArrayList<>(), 960, 0, 0) == null);

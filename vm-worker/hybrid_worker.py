@@ -1803,6 +1803,138 @@ def detect_utterance_format(data: bytes) -> str:
     return "unknown"
 
 
+# --- Android MediaCodec由来Ogg Opusの正規化 ---
+# Androidのopusエンコーダが返すcsd-0は素のOpusHeadではなく
+# "AOPUSHDR" + 8バイト長 + OpusHead + ... + "AOPUSDLY"/"AOPUSPRL"
+# というAndroid独自形式で、これをそのまま先頭ページに入れたOggは
+# ffmpegで開けない (Pixel 8a v0.1.2で実測)。送信側で直すのが本筋だが、
+# 既に配ったアプリや他実装からの発話も受けられるよう、ワーカー側でも
+# 先頭ページを素のOpusHeadに置き換え、ページ連番とCRCを直す。
+
+_OGG_CRC_TABLE = []
+for _i in range(256):
+    _r = _i << 24
+    for _ in range(8):
+        _r = ((_r << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if _r & 0x80000000 \
+            else (_r << 1) & 0xFFFFFFFF
+    _OGG_CRC_TABLE.append(_r)
+
+
+def _ogg_crc(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ _OGG_CRC_TABLE[
+            ((crc >> 24) ^ byte) & 0xFF]
+    return crc
+
+
+def _parse_ogg_pages(data: bytes):
+    """Oggページ列を [(header_type, granule, serial, payload, segments)]
+    に分解する。segmentsは元のセグメント表 (パケット境界) で、
+    再構築時にそのまま使う (1ページ複数パケットを壊さないため)。
+
+    壊れている/上限を超える場合はNone。継続パケット (header_typeの
+    bit0) は発話では想定しないため、あればNone (安全側に倒す)。
+    """
+    pages = []
+    pos = 0
+    while pos < len(data):
+        if len(pages) > 10000 or pos + 27 > len(data) \
+                or data[pos:pos + 4] != b"OggS" or data[pos + 4] != 0:
+            return None
+        header_type = data[pos + 5]
+        if header_type & 0x01:
+            return None
+        granule = int.from_bytes(data[pos + 6:pos + 14], "little")
+        serial = int.from_bytes(data[pos + 14:pos + 18], "little")
+        segments = data[pos + 26]
+        table_end = pos + 27 + segments
+        if table_end > len(data):
+            return None
+        body_len = sum(data[pos + 27:table_end])
+        end = table_end + body_len
+        if end > len(data):
+            return None
+        pages.append((header_type, granule, serial, data[table_end:end],
+                      list(data[pos + 27:table_end])))
+        pos = end
+    return pages or None
+
+
+def _ogg_page(serial: int, sequence: int, header_type: int,
+              granule: int, payload: bytes,
+              segments: list | None = None) -> bytes:
+    if segments is None:
+        segments = []
+        remaining = len(payload)
+        while remaining >= 255:
+            segments.append(255)
+            remaining -= 255
+        segments.append(remaining)
+    header = bytearray(27 + len(segments))
+    header[0:4] = b"OggS"
+    header[5] = header_type
+    header[6:14] = granule.to_bytes(8, "little", signed=False)
+    header[14:18] = serial.to_bytes(4, "little")
+    header[18:22] = sequence.to_bytes(4, "little")
+    header[26] = len(segments)
+    header[27:] = bytes(segments)
+    page = bytes(header) + payload
+    crc = _ogg_crc(page)
+    return page[:22] + crc.to_bytes(4, "little") + page[26:]
+
+
+def _extract_opus_head(payload: bytes) -> bytes | None:
+    """AOPUSHDR形式の先頭パケットから素のOpusHeadを取り出す。"""
+    # "AOPUSHDR" + int64長 + OpusHead...
+    if len(payload) < 16 + 19 or not payload.startswith(b"AOPUSHDR"):
+        return None
+    head = payload[16:]
+    if not head.startswith(b"OpusHead"):
+        return None
+    channels = head[9]
+    if not 1 <= channels <= 8:
+        return None
+    mapping_family = head[18]
+    head_len = 19 if mapping_family == 0 else 21 + channels
+    if len(head) < head_len:
+        return None
+    return head[:head_len]
+
+
+def _normalize_android_opus_ogg(data: bytes) -> bytes:
+    """Android MediaMuxer/MediaCodecのogg opusを標準形式へ直す。
+
+    先頭ページのOpusHeadが AOPUSHDR 等の独自ラッパーに包まれており、
+    ffmpegが開けないため、OpusHeadだけを取り出してページを組み直す
+    (Johnのパッチが土台。ページ連番とCRCを付け直す)。標準形式・
+    解析できない入力はそのまま返し、ffmpeg側の判定に委ねる。
+    組み直しでは元のセグメント表を保持する (1ページに複数パケットが
+    入ったffmpeg製opusを壊さないため)。
+    """
+    if b"AOPUSHDR" not in data[:128]:
+        return data
+    pages = _parse_ogg_pages(data)
+    if pages is None:
+        return data
+    first_payload = pages[0][3]
+    if first_payload.startswith(b"OpusHead"):
+        return data
+    head = _extract_opus_head(first_payload)
+    if head is None:
+        return data
+    serial = pages[0][2]
+    if any(page[2] != serial for page in pages):
+        return data
+    out = [_ogg_page(serial, 0, 0x02, 0, head)]
+    for sequence, (header_type, granule, _serial, payload,
+                   segments) in enumerate(pages[1:], start=1):
+        out.append(_ogg_page(serial, sequence,
+                             header_type & ~0x02, granule, payload,
+                             segments))
+    return b"".join(out)
+
+
 # opus発話のデコード出力上限: 16kHzモノラル16bitで
 # MAX_UTTERANCE_SECONDS 分 + wavヘッダー。これを超える細工opusは
 # 切り捨てではなく失敗として扱う (下流の長さ検証でも弾かれる)。
@@ -1825,6 +1957,9 @@ def decode_opus_utterance(data: bytes,
     if not ffmpeg:
         log("ffmpegが見つからないためopus発話をデコードできません")
         return None
+    # Android MediaCodec由来のAOPUSHDR先頭ページはffmpegで開けない
+    # ため、素のOpusHeadへ正規化してから渡す (素のopusは素通し)。
+    data = _normalize_android_opus_ogg(data)
     try:
         result = subprocess.run(
             [ffmpeg, "-nostdin", "-v", "error",
@@ -4131,6 +4266,53 @@ def self_test() -> int:
             _pcm, _rate, _ch = wav_bytes_to_pcm(decoded)
             assert _rate == 16000 and _ch == 1
             opus16.unlink()
+        # Android MediaCodec由来AOPUSHDR先頭ページの正規化:
+        # 素のopusは素通し、AOPUSHDR形式はOpusHeadへ置き換えて
+        # デコードできる。壊れた入力はNone。
+        if shutil.which("ffmpeg"):
+            opus_src = convert_to_opus(real_wav)
+            assert opus_src is not None
+            plain = opus_src.read_bytes()
+            assert _normalize_android_opus_ogg(plain) == plain
+            pages = _parse_ogg_pages(plain)
+            assert pages is not None and len(pages) >= 3
+            head = pages[0][3]
+            android_head = (b"AOPUSHDR"
+                            + (len(head) + 3).to_bytes(8, "little")
+                            + head + b"\x01\x00\x00"
+                            + b"AOPUSDLY" + (8).to_bytes(8, "little")
+                            + (312 * 1_000_000_000 // 48000).to_bytes(
+                                8, "little")
+                            + b"AOPUSPRL" + (8).to_bytes(8, "little")
+                            + (80_000_000).to_bytes(8, "little"))
+            android_ogg = b"".join(
+                _ogg_page(pages[0][2], seq,
+                          0x02 if seq == 0 else ht & ~0x02, granule,
+                          android_head if seq == 0 else payload,
+                          None if seq == 0 else segments)
+                for seq, (ht, granule, _serial, payload, segments)
+                in enumerate(pages))
+            assert detect_utterance_format(android_ogg) == "opus"
+            normalized = _normalize_android_opus_ogg(android_ogg)
+            assert normalized is not None
+            norm_pages = _parse_ogg_pages(normalized)
+            assert norm_pages is not None
+            assert norm_pages[0][3] == head
+            assert len(norm_pages) == len(pages)
+            decoded_android = decode_opus_utterance(android_ogg)
+            assert decoded_android is not None
+            _pcm2, _rate2, _ch2 = wav_bytes_to_pcm(decoded_android)
+            assert _rate2 == 16000 and _ch2 == 1
+            # 長さが元のopusデコードとほぼ一致する
+            decoded_plain = decode_opus_utterance(plain)
+            assert decoded_plain is not None
+            assert abs(len(decoded_android)
+                       - len(decoded_plain)) <= 16000 * 2 // 10
+            opus_src.unlink()
+        assert _normalize_android_opus_ogg(b"OggSfake") == b"OggSfake"
+        assert _normalize_android_opus_ogg(b"") == b""
+        assert decode_opus_utterance(
+            b"OggS" + b"\x00" * 23 + b"AOPUSHDR" + b"\xff" * 64) is None
         # 壊れたopus・ffmpeg無しはNone (発話を捨てる経路)
         assert decode_opus_utterance(b"OggS" + b"\x00" * 23
                                      + b"OpusHead" + b"\xff" * 64) is None

@@ -116,6 +116,47 @@ final class OggOpusMuxer {
         for (int i = 0; i < 4; i++) out.write((v >> (8 * i)) & 0xFF);
     }
 
+    /**
+     * MediaCodecのcsd-0から素のOpusHeadを取り出す。
+     * 端末によってはcsd-0が "AOPUSHDR" + 8バイト長 + OpusHead + ...
+     * というAndroid独自形式で、そのままOgg先頭ページに入れると
+     * ffmpeg等で開けない (Pixel 8aで実測)。素のOpusHeadならそのまま、
+     * AOPUSHDR形式なら埋め込まれたOpusHeadだけを返す。判別できな
+     * ければnull (呼び出し側が自前OpusHeadへフォールバック)。
+     */
+    static byte[] normalizeOpusHead(byte[] csd0) {
+        if (csd0 == null) return null;
+        int offset = 0;
+        if (startsWith(csd0, "AOPUSHDR")) {
+            offset = 16; // magic 8 + 長さ 8
+        }
+        if (csd0.length < offset + 19
+                || !startsWithAt(csd0, offset, "OpusHead")) {
+            return null;
+        }
+        int channels = csd0[offset + 9] & 0xFF;
+        if (channels < 1 || channels > 8) return null;
+        int mappingFamily = csd0[offset + 18] & 0xFF;
+        int headLength = mappingFamily == 0 ? 19 : 21 + channels;
+        if (csd0.length < offset + headLength) return null;
+        byte[] head = new byte[headLength];
+        System.arraycopy(csd0, offset, head, 0, headLength);
+        return head;
+    }
+
+    private static boolean startsWith(byte[] data, String magic) {
+        return startsWithAt(data, 0, magic);
+    }
+
+    private static boolean startsWithAt(byte[] data, int offset,
+                                        String magic) {
+        if (data.length < offset + magic.length()) return false;
+        for (int i = 0; i < magic.length(); i++) {
+            if (data[offset + i] != (byte) magic.charAt(i)) return false;
+        }
+        return true;
+    }
+
     /** 16kHzモノラル用OpusHeadを作る (csd-0が取れない場合の代替)。 */
     static byte[] opusHead16kMono(int preSkip) {
         byte[] head = new byte[19];
