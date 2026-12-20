@@ -3171,7 +3171,8 @@ class HybridWorker:
         for index, sentence in enumerate(sentences):
             t0 = time.monotonic()
             audio_path = self.tts_engine.synthesize(sentence)
-            synth_total += time.monotonic() - t0
+            synth_sec = time.monotonic() - t0
+            synth_total += synth_sec
             # 文ごとの音量ばらつきを揃える (挨拶もここを通る)
             t0 = time.monotonic()
             self._normalize_volume(audio_path)
@@ -3181,8 +3182,10 @@ class HybridWorker:
                 if should_convert_to_opus(
                     audio_path,
                     getattr(self.cfg, "reply_format", "auto")) else None
-            convert_total += time.monotonic() - t1
+            convert_sec = time.monotonic() - t1
+            convert_total += convert_sec
             send_path = opus_path or audio_path
+            size = 0
             try:
                 size = send_path.stat().st_size
                 sent_total += size
@@ -3211,17 +3214,23 @@ class HybridWorker:
                             path.unlink()
                         except OSError:
                             pass
-            post_total += time.monotonic() - t2
+            post_sec = time.monotonic() - t2
+            post_total += post_sec
             if ok:
                 self._current_posted = True
             all_ok = all_ok and ok
-            # 文単位の投稿時刻 (1文目までの時間を測るため毎文残す)
+            # 文単位の投稿時刻 (1文目までの時間を測るため毎文残す)。
+            # 形式・サイズ・変換/投稿秒も出す (reply_format=wav/opus の
+            # 比較測定用。変換を省いた分と投稿が増えた分を文ごとに比べる)
             elapsed = (time.monotonic() - detected_at) \
                 if detected_at is not None else None
+            fmt = send_path.suffix.lower().lstrip(".") or "wav"
             log(f"文投稿 {first_sentence_no + index}文目: "
                 + (f"検知から{elapsed:.1f}秒 " if elapsed is not None
                    else "")
-                + f"{len(sentence)}文字"
+                + f"{len(sentence)}文字 {fmt} {size / 1024:.1f}KB "
+                + f"合成{synth_sec:.2f}秒 変換{convert_sec:.2f}秒 "
+                + f"投稿{post_sec:.2f}秒"
                 + ("" if ok else " (投稿失敗)"))
             content_log(
                 f"文投稿 {first_sentence_no + index}文目: 「{sentence}」")

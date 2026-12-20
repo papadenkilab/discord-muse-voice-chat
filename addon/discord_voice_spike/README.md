@@ -215,7 +215,7 @@ SenseVoice のモデル取得に失敗した場合は、自動で whisper に切
 | `debug_log_content` | `false` | 話者名・文字起こし・返答文をログに出す（デバッグ用）。既定はメタ情報のみ |
 | `barge_in_enabled` | `true` | 割り込み発話対応。`false` で従来の半二重（再生中は録音を捨てる） |
 | `vad_engine` | `silero` | 発話判定。`silero`（学習済みモデル同梱、小さい声・ノイズに強い）/ `energy`（従来の音量しきい値） |
-| `vad_silence_seconds` | `0` | 無音確定秒数。`0` で自動（silero: 0.3秒 / energy: 0.45秒）。文中で切れすぎる場合は `0.45` 等に上げる |
+| `vad_silence_seconds` | `0` | 無音確定秒数。`0` で自動（silero: 0.3秒 / energy: 0.45秒）。文中で切れすぎる場合は `0.45` 等に上げる。`0.2` に下げると発話終了検知が0.1秒早くなるが文中の短い間で切れやすくなる |
 | `record_seconds` | `15` | spike モードの録音秒数 |
 | `cleanup_unused_models` | `true` | 起動時に使っていないモデルキャッシュを自動削除する（下記） |
 

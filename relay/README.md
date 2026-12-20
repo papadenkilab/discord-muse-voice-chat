@@ -118,7 +118,7 @@ bash setup_termux.sh   # davey のソースビルドで10〜20分かかる場合
 | `bind_port` | `8765` | API 待ち受けポート |
 | `data_dir` | `data` | 発話・返答・イベント保存先 |
 | `vad_engine` | `silero` | `silero` (要 sherpa-onnx、無ければ自動で energy) / `energy` |
-| `vad_silence_seconds` | `0` (自動) | 無音確定秒数 |
+| `vad_silence_seconds` | `0` (自動) | 無音確定秒数。`0.2` で終了検知が0.1秒早くなるが文中の短い間で切れやすくなる |
 | `barge_in_enabled` | `true` | 割り込み発話で再生停止 |
 | `utterance_format` | `auto` | 発話の登録形式。auto/opusはffmpegがあればopus 24kbpsに圧縮（無ければwav）、wavは無圧縮 |
 | `tls_cert_file` / `tls_key_file` | 空 | 両方指定で HTTPS 待ち受け |
