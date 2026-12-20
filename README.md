@@ -62,9 +62,9 @@ Android版は実機でDiscordへの接続を確認済みです（2026-12-20）�
 
 ### A. Home Assistant方式
 
-1. `custom_components/voice_bridge/` をHAの `/config/custom_components/` へコピーし、HAを再起動して統合「Voice Bridge」を追加
-2. `addon/discord_voice_spike/` をHAのローカルアドオンとして配置し、BotトークンとボイスチャンネルIDを設定して起動。必要に応じて `allowed_user_ids`（発話を受け付けるユーザーID、カンマ区切り）も設定する
-3. ワーカー側（下記）を `bridge_mode: "ha"` で起動し、接続先URLと認証を自分の環境に合わせる
+1. 上の「ワンクリック導入」のバッジから、HACSで統合「Voice Bridge」を入れ、アドオンリポジトリを追加してアドオン「Discord Voice Spike」をインストールする（手動の場合は `custom_components/voice_bridge/` をHAの `/config/custom_components/` へコピーし、`addon/discord_voice_spike/` をローカルアドオンとして配置）
+2. アドオンにBotトークンとボイスチャンネルIDを設定して起動。必要に応じて `allowed_user_ids`（発話を受け付けるユーザーID、カンマ区切り）も設定する
+3. ワーカー側（下記）を `bridge_mode: "ha"` で起動し、接続先URLと認証を自分の環境に合わせる。HA長期アクセストークンはHAのプロフィール画面（左下のユーザー名 → セキュリティ → 長期アクセストークン）で発行する
 
 統合 `voice_bridge` のAPIは**全てHA管理者アカウント限定**です（発話音声は会話そのもので、返答投稿はBotにVCで喋らせる操作のため）。アドオンはSupervisorトークンで接続しますが、外部ワーカーの長期アクセストークンは管理者ユーザーのものを使ってください。非管理者のHAユーザーでは使えません。
 
@@ -73,7 +73,7 @@ Android版は実機でDiscordへの接続を確認済みです（2026-12-20）�
 - Windows / Linux: `relay/` のセットアップ手順（`relay/README.md`）に従い、`config.example.json` を `config.json` にコピーしてBotトークン、ボイスチャンネルID、`bridge_token`（16文字以上のランダム文字列。空白・非ASCII不可、プレースホルダのままだと起動しない）、`allowed_user_ids` を設定
   - APIの待ち受けは**既定でループバック（`127.0.0.1`）のみ**です。別マシンのワーカーから接続する場合は、`bind_host` をLAN / Tailscale等のプライベート経路のアドレス（または `0.0.0.0`）に変更してください。外部向けにすると起動時に警告が出ます
   - TLS証明書と鍵（`tls_cert_file` / `tls_key_file`）を両方指定するとHTTPS待ち受けになります
-- Android: `relay/android-app/` をビルドしてインストールし、Botトークン、ボイスチャンネルID、`bridge_token` を入力して開始。画面に端末のIPv4 / IPv6が表示され、タップでコピーできる。トークンはAndroid Keystoreで暗号化して保存されます
+- Android: [Releases](https://github.com/papadenkilab/discord-muse-voice-chat/releases) のAPKをインストールするか、`relay/android-app/` をビルドしてインストールし、Botトークン、ボイスチャンネルID、`bridge_token` を入力して開始。画面に端末のIPv4 / IPv6が表示され、タップでコピーできる。トークンはAndroid Keystoreで暗号化して保存されます
   - Android版の待ち受けアドレスは設定画面で指定できます（既定はIPv4全インターフェース `0.0.0.0`。同一端末のワーカーなら `127.0.0.1`、経路が決まっているなら特定のLAN / Tailscaleアドレスへ絞ることを推奨）。**発話者の許可リストはありません**。対象VCに入れる人を信頼できる範囲に限ってください（他Botの発話は除外されます）
 - ワーカー側は `bridge_mode: "relay"`、`relay_base_url` に中継のURL、同じ `bridge_token` を設定
 
@@ -103,7 +103,7 @@ VCに入れる全員が音声でAIへ指示を送れる状態を避けるため�
 - 発話音声と文字起こしは、受け渡し先（HA／中継）とワーカーを通ります。家族など他の人が入るチャンネルでは、事前に共有してください
 - 人が入ったときだけVCに参加し、全員退出で退出します（許可リスト設定時は、許可された人がいる間だけ）
 - ログには話者名・ユーザーID・文字起こし全文・返答文を出さないようにしています（メタ情報のみ）
-- モデル、声ファイル、履歴、実設定ファイル、鍵、APK等のビルド成果物は同梱していません。各自で取得・設定・ビルドしてください
+- モデル、声ファイル、履歴、実設定ファイル、署名鍵は同梱していません。各自で取得・設定してください（Android APKはReleasesにあります）
 - 同梱のサードパーティ成果物（Silero VADモデル、libdave-jvm等）と、実行時に取得するモデル・依存のライセンスは `NOTICE` を参照してください
 
 ## Muse側の設定事項
