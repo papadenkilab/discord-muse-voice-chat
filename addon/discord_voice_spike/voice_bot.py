@@ -86,6 +86,9 @@ class BoundedSet:
     def __contains__(self, item: str) -> bool:
         return item in self._items
 
+    def __iter__(self):
+        return iter(list(self._items))
+
     def __len__(self) -> int:
         return len(self._items)
 
@@ -623,6 +626,27 @@ class VoiceBot:
             base_url=cfg.ha_api_base, token=cfg.supervisor_token
         )
         self.last_reply_id = None  # None=未取得 (初回ポーリングで最新IDだけ拾う)
+        # 返答セッション世代。全員退出 (意図的退出) で進め、旧世代の
+        # ポーリング/合成/再生タスクがキャンセル待ち上限を超えて
+        # 生き残っても、その結果を新セッションへ投入・再生させない
+        self._reply_generation = 0
+        self._reply_task_generation: int | None = None
+        # cancel待ち上限を超えても終わらなかった旧返答タスク (参照保持)
+        self._stale_reply_tasks: set[asyncio.Task] = set()
+        # 割り込み時点で存在した返答IDの上限。これ以下の未取得返答
+        # (キュー満杯・ロングポーリング中で未投入等) も再生しない
+        self._discard_watermark: int | None = None
+        # 現セッションで送信した発話ID。退出/割り込み時に破棄対象へ
+        # 移し、遅れて届く旧発話への回答を再入室後に再生しない
+        self._session_utterance_ids = BoundedSet()
+        # 観測した返答IDの最大値 (退出後の初回取得でID巻き戻りを検知)
+        self._reply_id_high_water: int | None = None
+        # カーソル再取得完了の通知 (挨拶がカーソル取得前に投稿されて
+        # 読み飛ばされる競合を避けるため、joined送信前に待つ)
+        self._cursor_ready_event: asyncio.Event | None = None
+        # 全員退出を voice state イベントで観測した印。再入室が
+        # supervise の再判定より速くても退出→再入室として扱う
+        self._saw_empty = False
         # hybrid入退室検知用。Eventはループ内で遅延生成する
         self.voice_state_changed: asyncio.Event | None = None
         self._reply_poll_task: asyncio.Task | None = None
@@ -712,6 +736,17 @@ class VoiceBot:
     def notify_voice_state_change(self) -> None:
         if self.voice_state_changed is not None:
             self.voice_state_changed.set()
+
+    def note_voice_state_members(self, members, bot_id=None) -> None:
+        """対象VCから人が退出した直後の残りメンバーを記録する。
+
+        全員退出→再入室が supervise の再判定より速いと、退出が
+        観測されずセッション継続扱いになり未再生の前の回答が
+        再生されるため、無人になった事実を印に残す。
+        """
+        if self._hybrid_joined and self.count_humans(
+                members, bot_id, self.cfg.allowed_user_ids) == 0:
+            self._saw_empty = True
 
     def _make_voiced_fn(self, uid: int):
         """話者ごとのSilero判定関数 (区切り/割り込みで共有)。
@@ -855,16 +890,39 @@ class VoiceBot:
             )
 
     # -- 割り込み発話 (イベントループ側) --
+    @staticmethod
+    def _reply_id_int(value) -> int | None:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _note_reply_id_seen(self, value) -> None:
+        numeric = self._reply_id_int(value)
+        if numeric is not None and (
+                self._reply_id_high_water is None
+                or numeric > self._reply_id_high_water):
+            self._reply_id_high_water = numeric
+
+    def _is_stale_generation(self, generation) -> bool:
+        return generation is not None \
+            and generation != self._reply_generation
+
     def _mark_reply_discarded(self, reply: dict | None) -> None:
         if not reply:
             return
         if reply.get("id") is not None:
             self._discarded_reply_ids.add(str(reply["id"]))
+            self._note_reply_id_seen(reply["id"])
         if reply.get("in_reply_to") is not None:
             self._discarded_in_reply_to.add(str(reply["in_reply_to"]))
 
     def _is_discarded_reply(self, reply: dict) -> bool:
         if str(reply.get("id")) in self._discarded_reply_ids:
+            return True
+        numeric = self._reply_id_int(reply.get("id"))
+        if numeric is not None and self._discard_watermark is not None \
+                and numeric <= self._discard_watermark:
             return True
         in_reply_to = reply.get("in_reply_to")
         return (
@@ -872,21 +930,60 @@ class VoiceBot:
             and str(in_reply_to) in self._discarded_in_reply_to
         )
 
-    def discard_pending_replies(self) -> int:
-        """再生キューに残っている古い返答を破棄する。破棄件数を返す。"""
+    def _discard_session_utterances(self) -> None:
+        """現セッションの発話への回答を今後届いても再生しない。"""
+        for utterance_id in self._session_utterance_ids:
+            self._discarded_in_reply_to.add(utterance_id)
+        self._session_utterance_ids.clear()
+
+    def _drain_reply_queues_marking_discarded(self) -> int:
+        """未再生返答を破棄済みにしてキューを空にする。件数を返す。"""
         discarded = 0
         self._mark_reply_discarded(self._current_reply)
+        # 合成/ダウンロード中の返答も破棄対象にする (完了後に
+        # prepared へ入って再生されるのを防ぐ)
+        for rid in self._inflight_reply_ids:
+            self._discarded_reply_ids.add(rid)
+            self.processed_reply_ids.add(rid)
         while not self.reply_queue.empty():
             reply = self.reply_queue.get_nowait()
             self._mark_reply_discarded(reply)
+            self.processed_reply_ids.add(str(reply["id"]))
             self.reply_queue.task_done()
             discarded += 1
         while not self.prepared_reply_queue.empty():
             reply, path = self.prepared_reply_queue.get_nowait()
             self._mark_reply_discarded(reply)
+            self.processed_reply_ids.add(str(reply["id"]))
             Path(path).unlink(missing_ok=True)
             self.prepared_reply_queue.task_done()
             discarded += 1
+        return discarded
+
+    def discard_pending_replies(self) -> int:
+        """割り込み時: 未再生の古い返答を破棄する。破棄件数を返す。
+
+        キュー内だけでなく、合成中 (inflight)・未取得 (キュー満杯や
+        ロングポーリング中でカーソル未進行) の分も、ID上限
+        (watermark) と発話IDで後から届く分まで破棄対象にする。
+        割り込み発話自体はこの後に送信されるため対象にならない。
+        """
+        known_ids = [
+            self._reply_id_int(self.last_reply_id),
+            self._reply_id_int((self._current_reply or {}).get("id")),
+        ]
+        known_ids += [self._reply_id_int(rid)
+                      for rid in self._inflight_reply_ids]
+        discarded = self._drain_reply_queues_marking_discarded()
+        known_ids += [self._reply_id_int(rid)
+                      for rid in self._discarded_reply_ids]
+        numeric = [value for value in known_ids if value is not None]
+        if numeric:
+            watermark = max(numeric)
+            if self._discard_watermark is None \
+                    or watermark > self._discard_watermark:
+                self._discard_watermark = watermark
+        self._discard_session_utterances()
         return discarded
 
     def _handle_barge_in(self, uid: int) -> None:
@@ -1097,6 +1194,10 @@ class VoiceBot:
                 await asyncio.sleep(delay)
                 delay *= 3
 
+    def _note_utterance_posted(self, utterance_id) -> None:
+        if utterance_id is not None:
+            self._session_utterance_ids.add(str(utterance_id))
+
     async def post_audio(self, name: str, pcm: bytes, seconds: float,
                          user_id=None) -> None:
         """hybrid: 発話音声を voice_bridge API へPOSTする (再試行あり)。
@@ -1156,10 +1257,12 @@ class VoiceBot:
                         user_id=user_id, filename=filename,
                     ),
                 )
+                self._note_utterance_posted(utterance_id)
                 print(f"[voice-bot] 発話を送信しました (id={utterance_id}, "
                       f"wav {len(audio) / 1024:.1f}KB, "
                       "opus拒否のためフォールバック)", flush=True)
                 return
+            self._note_utterance_posted(utterance_id)
             print(f"[voice-bot] 発話を送信しました (id={utterance_id}, "
                   f"{filename.rsplit('.', 1)[-1]} "
                   f"{len(audio) / 1024:.1f}KB)", flush=True)
@@ -1304,23 +1407,60 @@ class VoiceBot:
             path.unlink(missing_ok=True)
 
     # -- hybrid: voice_bridge から返答音声 (opus/wav) を受信 --
-    async def reply_poll_loop(self) -> None:
+    def _forget_reply_id_memory(self) -> None:
+        """返答ID巻き戻り時: 旧ID空間の記憶を捨てる (再発行ID対策)。"""
+        self.processed_reply_ids.clear()
+        self._inflight_reply_ids.clear()
+        self._discarded_reply_ids.clear()
+        self._discarded_in_reply_to.clear()
+        self._session_utterance_ids.clear()
+        self._discard_watermark = None
+
+    async def reply_poll_loop(self, generation: int | None = None) -> None:
         """repliesをロングポーリング (wait=25) で待ち、新着を再生キューへ入れる。
 
-        初回は最新IDだけ取得し、起動前の古い返答は再生しない。
+        初回は最新IDだけ取得し、参加前の古い返答は再生しない。
         統合がwait未対応で即時空応答が返る場合や
         接続失敗時は、0.3秒間隔ポーリングにフォールバックする。
-        VC退出時はタスクごとキャンセルされる。
+        全員退出で世代が進んだら、取得中だったロングポーリングの
+        結果は新セッションへ投入せず、旧タスクとして終了する
+        (キャンセルが効かず生き残った場合の再再生防止)。
         """
+        if generation is None:
+            generation = self._reply_generation
         while True:
+            if self._is_stale_generation(generation):
+                return
             started = time.monotonic()
+            after = self.last_reply_id
             try:
-                wait = None if self.last_reply_id is None else 25
+                wait = None if after is None else 25
                 replies, latest = await self.bridge.fetch_replies(
-                    after=self.last_reply_id, wait=wait
+                    after=after, wait=wait
                 )
-                if self.last_reply_id is None:
+                if self._is_stale_generation(generation):
+                    # 退出→再入室を跨いだ取得結果。カーソルもキューも
+                    # 触らずに終了する
+                    return
+                if after is None:
+                    latest_int = self._reply_id_int(latest)
+                    if latest_int is not None \
+                            and self._reply_id_high_water is not None \
+                            and latest_int < self._reply_id_high_water:
+                        # 不在中にストアが作り直されIDが巻き戻った。
+                        # 旧IDの処理済み/破棄済み記憶で新しい挨拶等を
+                        # 飛ばさないよう捨てる
+                        print(
+                            "[voice-bot] 返答IDの巻き戻りを検知。"
+                            f"{self._reply_id_high_water} -> {latest}",
+                            flush=True,
+                        )
+                        self._forget_reply_id_memory()
                     self.last_reply_id = latest if latest is not None else 0
+                    self._reply_id_high_water = self._reply_id_int(
+                        self.last_reply_id)
+                    if self._cursor_ready_event is not None:
+                        self._cursor_ready_event.set()
                     print(
                         f"[voice-bot] voice_bridge 接続OK (最新reply id={self.last_reply_id})",
                         flush=True,
@@ -1330,39 +1470,43 @@ class VoiceBot:
                     # 残すと新しいID空間の同じIDが処理済みとして捨てられ、
                     # 返答が再生されなくなる)
                     if latest is not None and not replies:
-                        try:
-                            if int(latest) < int(self.last_reply_id):
-                                print(
-                                    "[voice-bot] 返答IDの巻き戻りを検知。"
-                                    f"{self.last_reply_id} -> {latest}",
-                                    flush=True,
-                                )
-                                self.last_reply_id = latest
-                                self.processed_reply_ids.clear()
-                                self._inflight_reply_ids.clear()
-                                self._discarded_reply_ids.clear()
-                                self._discarded_in_reply_to.clear()
-                        except (TypeError, ValueError):
-                            pass
+                        latest_int = self._reply_id_int(latest)
+                        after_int = self._reply_id_int(after)
+                        if latest_int is not None and after_int is not None \
+                                and latest_int < after_int:
+                            print(
+                                "[voice-bot] 返答IDの巻き戻りを検知。"
+                                f"{after} -> {latest}",
+                                flush=True,
+                            )
+                            self.last_reply_id = latest
+                            self._reply_id_high_water = latest_int
+                            self._forget_reply_id_memory()
+                            continue
+                    self._note_reply_id_seen(latest)
                     # 文単位で複数replyが届いてもID順にキューへ入れ、順序を保つ。
                     # processed 化はダウンロード成功後 (reply_download_loop)。
                     # ここでは inflight で重複投入だけ防ぐ
-                    advanced = self.last_reply_id
+                    advanced = after
                     for reply in sorted(replies, key=lambda r: str(r["id"]).zfill(20)):
                         rid = str(reply["id"])
+                        self._note_reply_id_seen(reply["id"])
                         if rid in self.processed_reply_ids or rid in self._inflight_reply_ids:
                             advanced = reply["id"]
                             continue
                         if self._is_discarded_reply(reply):
-                            # 割り込みで破棄した返答の続きは再生しない
+                            # 割り込み/退出で破棄した返答の続きは再生しない
                             self.processed_reply_ids.add(rid)
                             advanced = reply["id"]
                             continue
+                        reply["_generation"] = generation
                         try:
                             self.reply_queue.put_nowait(reply)
                         except asyncio.QueueFull:
                             # 満杯分は last_reply_id を進めず次回ポーリングで
-                            # 取り直す (処理済みにして消さない)
+                            # 取り直す (処理済みにして消さない)。退出時は
+                            # 世代とカーソルがリセットされるため再入室後に
+                            # 取り直して再生することはない
                             print(
                                 "[voice-bot] 返答キューが満杯のため残りは次回取得します",
                                 flush=True,
@@ -1373,10 +1517,14 @@ class VoiceBot:
                     else:
                         if latest is not None:
                             advanced = latest
+                    if self._is_stale_generation(generation):
+                        return
                     self.last_reply_id = advanced
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 - 再試行し続ける
+                if self._is_stale_generation(generation):
+                    return
                 now = time.monotonic()
                 if now - getattr(self, "_last_poll_error_log", 0) >= 60:
                     self._last_poll_error_log = now
@@ -1405,18 +1553,24 @@ class VoiceBot:
         キャンセルだけして即再作成すると、旧タスクが新タスクと
         並行してキュー・カーソルを触る競合が起きるため、再作成前に
         必ず完了を待つ。無限に待たないよう上限を付け、超過時は
-        ログして先へ進む。
+        ログして先へ進む (生き残った旧タスクは世代ガードで
+        無効化される)。wait_for(gather) はキャンセルを無視する
+        子がいると上限を超えて待ち続けるため asyncio.wait を使う。
         """
         live = [t for t in tasks if t is not None and not t.done()]
         for task in live:
             task.cancel()
         if not live:
             return
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*live, return_exceptions=True),
-                timeout=timeout)
-        except TimeoutError:
+        done, pending = await asyncio.wait(live, timeout=timeout)
+        for task in done:
+            if not task.cancelled():
+                task.exception()  # 例外を回収 (警告防止)
+        if pending:
+            for task in pending:
+                task.cancel()
+                self._stale_reply_tasks.add(task)
+                task.add_done_callback(self._stale_reply_tasks.discard)
             print("[voice-bot] 警告: 旧返答タスクの終了待ちが"
                   f"{timeout:.0f}秒を超えました", flush=True)
 
@@ -1425,36 +1579,73 @@ class VoiceBot:
 
         3タスクのどれか1つでも死んでいたら、生き残りを止めて全て
         作り直す (一部死亡のまま無言で返答が止まるのを防ぐ)。
-        reset_cursor=False は参加中の復旧用で、カーソルとキューを
-        保持して続きから再開する。
+        reset_cursor=False は参加中/切断復旧用で、カーソルとキューを
+        保持して続きから再開する。reset_cursor=True (新規参加) は
+        タスクが生きていても必ず破棄+リセットを適用する (退出検知が
+        遅れて旧タスクが残ったまま再入室した場合に、前の回答を
+        再生しないため)。
         """
-        if self._reply_tasks_alive():
+        if self._reply_tasks_alive() and not reset_cursor \
+                and not self._is_stale_generation(
+                    self._reply_task_generation):
             return
-        # 旧タスクのキャンセル完了を待ってから作り直す (競合防止)
+        if self._reply_tasks_alive():
+            # 新規参加なのに旧タスクが生きている: 先に意図的退出と
+            # 同じ破棄 (世代更新・未再生破棄・カーソルリセット) を行う
+            await self.stop_reply_tasks()
+        # 旧タスクのキャンセル完了を待ってから作り直す (競合防止)。
+        # 上限を超えて生き残った旧タスクは世代ガードで無効化される
         await self._cancel_and_wait((
             self._reply_poll_task,
             self._reply_download_task,
             self._reply_play_task,
         ))
-        # 死んだタスクが掴んでいた分の inflight は残すと重複防止に
-        # 引っかかり続けるため、復旧時は捨てる (カーソルは進んでいる
-        # ので再取得はされない。その1件は諦めて次から再生する)
-        self._inflight_reply_ids = BoundedSet()
         if reset_cursor:
-            # 参加前の古い返答は再生しない (初回ポーリングで最新IDだけ拾う)
+            # 参加前の古い返答は再生しない (初回ポーリングで最新IDだけ拾う)。
+            # stop_reply_tasks 経由で既に破棄済みでも冪等に再適用する
+            self._reply_generation += 1
+            self._discard_session_utterances()
+            self._drain_reply_queues_marking_discarded()
+            self._inflight_reply_ids.clear()
+            self._current_reply = None
             self.last_reply_id = None
-            while not self.reply_queue.empty():
-                self.reply_queue.get_nowait()
-                self.reply_queue.task_done()
-            while not self.prepared_reply_queue.empty():
-                _reply, path = self.prepared_reply_queue.get_nowait()
-                Path(path).unlink(missing_ok=True)
-                self.prepared_reply_queue.task_done()
-        self._reply_poll_task = asyncio.create_task(self.reply_poll_loop())
+        else:
+            # 死んだタスクが掴んでいた分の inflight は残すと重複防止に
+            # 引っかかり続けるため、復旧時は捨てる (カーソルは進んでいる
+            # ので再取得はされない。その1件は諦めて次から再生する)。
+            # キュー内の未再生返答は保持する (切断復旧で再生する)
+            self._inflight_reply_ids = BoundedSet()
+        if self.last_reply_id is None:
+            self._cursor_ready_event = asyncio.Event()
+        else:
+            self._cursor_ready_event = None
+        generation = self._reply_generation
+        self._reply_task_generation = generation
+        self._reply_poll_task = asyncio.create_task(
+            self.reply_poll_loop(generation))
         self._reply_download_task = asyncio.create_task(
-            self.reply_download_loop()
+            self.reply_download_loop(generation)
         )
-        self._reply_play_task = asyncio.create_task(self.reply_play_loop())
+        self._reply_play_task = asyncio.create_task(
+            self.reply_play_loop(generation))
+
+    async def wait_reply_cursor_ready(self, timeout: float = 3.0) -> None:
+        """初回カーソル取得を待つ (joined送信前用)。
+
+        待たないと、挨拶がカーソル取得前に投稿された場合に初回
+        ポーリングが挨拶IDを最新として拾い、挨拶を読み飛ばす。
+        取得できない場合は上限で諦めて joined を送る (挨拶が
+        読み飛ばされる可能性は残るが、参加自体を止めない)。
+        """
+        event = self._cursor_ready_event
+        if event is None or event.is_set():
+            return
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except TimeoutError:
+            print("[voice-bot] 返答カーソルの初回取得が"
+                  f"{timeout:.0f}秒以内に終わらなかったため、"
+                  "参加イベントを先に送ります", flush=True)
 
     async def ensure_reply_tasks(self) -> None:
         """参加中に返答タスクが死んでいたらカーソル保持で再起動する。"""
@@ -1466,6 +1657,21 @@ class VoiceBot:
             await self.start_reply_tasks(reset_cursor=False)
 
     async def stop_reply_tasks(self) -> None:
+        """意図的退出/終了: 未再生返答を破棄してタスクを止める。
+
+        先に世代を進めて未再生分 (キュー・prepared・合成中) と
+        現セッション発話への遅延回答を破棄対象にし、カーソルを
+        リセットする。キャンセルが上限内に効かず旧タスクが
+        生き残っても、世代ガードで新セッションへ投入・再生
+        できない。切断 (人が残っている) では呼ばないこと
+        (キューとカーソルを保持して再参加後に続きを再生する)。
+        """
+        self._reply_generation += 1
+        self._discard_session_utterances()
+        self._drain_reply_queues_marking_discarded()
+        self._inflight_reply_ids.clear()
+        self._current_reply = None
+        self.last_reply_id = None
         tasks = [
             t
             for t in (
@@ -1478,32 +1684,48 @@ class VoiceBot:
         self._reply_poll_task = None
         self._reply_download_task = None
         self._reply_play_task = None
+        self._reply_task_generation = None
         await self._cancel_and_wait(tasks)
-        while not self.reply_queue.empty():
-            self.reply_queue.get_nowait()
-            self.reply_queue.task_done()
-        while not self.prepared_reply_queue.empty():
-            _reply, path = self.prepared_reply_queue.get_nowait()
-            Path(path).unlink(missing_ok=True)
-            self.prepared_reply_queue.task_done()
+        # キャンセル待ちの間に旧タスクが投入した分も破棄する
+        # (prepared へ put 中だった分など)
+        self._drain_reply_queues_marking_discarded()
+        self._inflight_reply_ids.clear()
 
-    async def reply_download_loop(self) -> None:
+    async def reply_download_loop(
+            self, generation: int | None = None) -> None:
         """返答音声を順序どおり先読みダウンロードする (再生と並行)。
 
         文単位で複数replyが届いても、単一ループで処理するので
-        ダウンロード順・再生順はID順のまま保たれる。
+        ダウンロード順・再生順はID順のまま保たれる。退出で世代が
+        進んだら、合成/ダウンロード中の結果は破棄して終了する。
         """
+        if generation is None:
+            generation = self._reply_generation
         while True:
             reply = await self.reply_queue.get()
             rid = str(reply["id"])
+            requeued = False
             try:
+                if self._is_stale_generation(generation):
+                    if not self._is_stale_generation(
+                            reply.get("_generation")):
+                        # 新セッションの返答を旧タスクが掴んでしまった。
+                        # 捨てずにキューへ戻して終了する
+                        try:
+                            self.reply_queue.put_nowait(reply)
+                        except asyncio.QueueFull:
+                            await self.reply_queue.put(reply)
+                        requeued = True
+                    else:
+                        self.processed_reply_ids.add(rid)
+                    return
                 if self._is_discarded_reply(reply):
                     self.processed_reply_ids.add(rid)
                     continue
                 if reply.get("delivery") == "text":
                     # text返答: 宅内chibiで直列合成する (並行合成は
                     # CPU競合で大幅に遅くなる実測があるため単一ループ)。
-                    # 合成中に割り込みが入ったら破棄する
+                    # 合成中に割り込み/退出が入ったら破棄する
                     text = str(reply.get("text") or "").strip()
                     if not text:
                         self.processed_reply_ids.add(rid)
@@ -1521,9 +1743,12 @@ class VoiceBot:
                     print(f"[voice-bot] chibi合成 {len(text)}文字 "
                           f"{time.monotonic() - t0:.2f}秒 (id={reply['id']})",
                           flush=True)
-                    if self._is_discarded_reply(reply):
+                    if self._is_stale_generation(generation) \
+                            or self._is_discarded_reply(reply):
                         Path(path).unlink(missing_ok=True)
                         self.processed_reply_ids.add(rid)
+                        if self._is_stale_generation(generation):
+                            return
                         continue
                     self.processed_reply_ids.add(rid)
                     await self.prepared_reply_queue.put((reply, Path(path)))
@@ -1532,9 +1757,12 @@ class VoiceBot:
                     "返答音声の取得",
                     lambda: self.bridge.download_reply(reply["id"]),
                 )
-                if self._is_discarded_reply(reply):
-                    # ダウンロード中に割り込みが入った古い返答は捨てる
+                if self._is_stale_generation(generation) \
+                        or self._is_discarded_reply(reply):
+                    # ダウンロード中に割り込み/退出が入った古い返答は捨てる
                     self.processed_reply_ids.add(rid)
+                    if self._is_stale_generation(generation):
+                        return
                     continue
                 suffix = self.reply_suffix(reply, audio_bytes)
                 fd, name = tempfile.mkstemp(suffix=suffix, prefix="voice-reply-")
@@ -1551,24 +1779,48 @@ class VoiceBot:
                 self.processed_reply_ids.add(rid)
                 print(f"[voice-bot] 返答の取得/宅内合成エラー: {e}", flush=True)
             finally:
-                self._inflight_reply_ids.discard(rid)
-                self.reply_queue.task_done()
+                if not requeued:
+                    self._inflight_reply_ids.discard(rid)
+                    self.reply_queue.task_done()
 
-    async def reply_play_loop(self) -> None:
+    async def reply_play_loop(self, generation: int | None = None) -> None:
         """ダウンロード済み返答を順序どおり再生する。"""
+        if generation is None:
+            generation = self._reply_generation
         while True:
             reply, path = await self.prepared_reply_queue.get()
+            requeued = False
             try:
+                if self._is_stale_generation(generation):
+                    if not self._is_stale_generation(
+                            reply.get("_generation")):
+                        # 新セッションの返答を旧タスクが掴んでしまった
+                        try:
+                            self.prepared_reply_queue.put_nowait(
+                                (reply, path))
+                        except asyncio.QueueFull:
+                            await self.prepared_reply_queue.put(
+                                (reply, path))
+                        requeued = True
+                    else:
+                        Path(path).unlink(missing_ok=True)
+                    return
                 if self._is_discarded_reply(reply):
                     Path(path).unlink(missing_ok=True)
                     continue
                 # 切断からの再参加待ちの間は再生せず保持する
                 # (未接続のまま play_path に渡すと返答が捨てられる)。
-                # 全員退出・終了時はタスクがキャンセルされて抜ける
+                # 全員退出で世代が進んだら保持せず破棄して終了する
                 while self.vc is None or not self.vc.is_connected():
+                    if self._is_stale_generation(generation):
+                        Path(path).unlink(missing_ok=True)
+                        return
                     await asyncio.sleep(0.5)
-                if self._is_discarded_reply(reply):
+                if self._is_stale_generation(generation) \
+                        or self._is_discarded_reply(reply):
                     Path(path).unlink(missing_ok=True)
+                    if self._is_stale_generation(generation):
+                        return
                     continue
                 self._current_reply = reply
                 # 返答文はログに出さない
@@ -1584,8 +1836,10 @@ class VoiceBot:
                 print(f"[voice-bot] 返答音声の再生エラー: {e}", flush=True)
                 Path(path).unlink(missing_ok=True)
             finally:
-                self._current_reply = None
-                self.prepared_reply_queue.task_done()
+                if self._current_reply is reply:
+                    self._current_reply = None
+                if not requeued:
+                    self.prepared_reply_queue.task_done()
 
     # -- 接続管理 --
     async def run(self) -> int:
@@ -1753,6 +2007,7 @@ class VoiceBot:
                 bot.vc = None
                 bot._listening = False
                 bot._hybrid_joined = False
+                bot._saw_empty = False
                 bot.playing = False
                 bot._playback_started_at = None
                 bot._barge_triggered = False
@@ -1819,6 +2074,21 @@ class VoiceBot:
                             guard.note_stable(now)
                     if humans == 0 and not guard.session_open:
                         retry_not_before = 0.0
+                    if bot._saw_empty and connected and humans > 0 \
+                            and bot._hybrid_joined:
+                        # 全員退出→再入室が再判定より速かった。退出と
+                        # して未再生返答を破棄し、次周期で新規参加する
+                        # (セッション継続扱いで前の回答を再生しない)
+                        print(
+                            "[voice-bot] 全員退出後の再入室を検知したため、"
+                            "退出してから参加し直します",
+                            flush=True,
+                        )
+                        bot._saw_empty = False
+                        await leave_hybrid(post_left=True)
+                        continue
+                    if humans == 0:
+                        bot._saw_empty = False
                     if bot._hybrid_joined and not connected and humans == 0:
                         # 切断されたまま全員退出していた場合の後始末
                         print(
@@ -1913,6 +2183,9 @@ class VoiceBot:
                                 flush=True)
                         else:
                             bot._left_pending = True
+                            # 挨拶が初回カーソル取得より先に投稿されて
+                            # 読み飛ばされないよう、取得完了を待つ
+                            await bot.wait_reply_cursor_ready()
                             if await bot.post_joined_event(
                                     bot.human_names(
                                         channel.members,
@@ -1993,6 +2266,14 @@ class VoiceBot:
                 getattr(after.channel, "id", None),
             }
             if target in channel_ids:
+                before_channel = before.channel
+                after_channel = after.channel
+                if getattr(before_channel, "id", None) == target \
+                        and getattr(after_channel, "id", None) != target:
+                    bot_id = client.user.id \
+                        if client.user is not None else None
+                    bot.note_voice_state_members(
+                        getattr(before_channel, "members", []), bot_id)
                 bot.notify_voice_state_change()
 
         @client.event

@@ -1193,3 +1193,258 @@ def test_text_reply_without_tts_is_dropped_not_crash():
             task.cancel()
 
     asyncio.run(run())
+
+
+# -- 退出→再入室で前の回答を再生しない (世代ガード) --
+
+class _FakeReplyStore:
+    """返答ストアの最小フェイク。latest は最大ID。"""
+
+    def __init__(self):
+        self.replies = []
+
+    @property
+    def latest(self):
+        return max((int(r["id"]) for r in self.replies), default=0)
+
+    def add(self, rid, in_reply_to=None):
+        reply = {"id": str(rid), "text": "x"}
+        if in_reply_to is not None:
+            reply["in_reply_to"] = in_reply_to
+        self.replies.append(reply)
+        return reply
+
+    async def fetch_replies(self, after=None, wait=None):
+        if after is None:
+            return [], self.latest
+        return ([r for r in self.replies if int(r["id"]) > int(after)],
+                self.latest)
+
+    async def download_reply(self, rid):
+        return b"RIFF" + b"\x00" * 40
+
+
+def _make_reply_bot(store):
+    bot = make_bot()
+    bot.bridge = store
+    bot.vc = SimpleNamespace(is_connected=lambda: True)
+    played = []
+
+    async def fake_play(path):
+        played.append(str(bot._current_reply["id"]))
+        Path(path).unlink(missing_ok=True)
+
+    bot.play_path = fake_play
+    return bot, played
+
+
+async def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("条件が満たされませんでした")
+
+
+def test_leave_rejoin_plays_only_greeting():
+    async def scenario():
+        store = _FakeReplyStore()
+        store.add(10, in_reply_to="u0")  # 参加前の古い回答
+        bot, played = _make_reply_bot(store)
+        await bot.start_reply_tasks(reset_cursor=True)
+        try:
+            await _wait_until(lambda: bot.last_reply_id == 10)
+            store.add(11)  # 挨拶
+            await _wait_until(lambda: played == ["11"])
+            bot._note_utterance_posted("u1")
+            store.add(12, in_reply_to="u1")  # 回答
+            await _wait_until(lambda: played == ["11", "12"])
+            # 全員退出: 未再生破棄+カーソルリセット
+            await bot.stop_reply_tasks()
+            assert bot.last_reply_id is None
+            store.add(13, in_reply_to="u1")  # 不在中に届いた旧回答の続き
+            # 再入室: 初回取得で13まで読み飛ばし、挨拶だけ再生する
+            await bot.start_reply_tasks(reset_cursor=True)
+            await _wait_until(lambda: bot.last_reply_id == 13)
+            store.add(14)  # 挨拶
+            await _wait_until(lambda: played == ["11", "12", "14"])
+            # 挨拶の後に遅れて届く旧発話への回答も再生しない
+            store.add(15, in_reply_to="u1")
+            await _wait_until(lambda: int(bot.last_reply_id) >= 15)
+            await asyncio.sleep(0.2)
+            assert played == ["11", "12", "14"]
+        finally:
+            await bot.stop_reply_tasks()
+
+    asyncio.run(scenario())
+
+
+def test_unplayed_replies_discarded_on_leave():
+    async def scenario():
+        store = _FakeReplyStore()
+        bot, played = _make_reply_bot(store)
+        bot.vc = SimpleNamespace(is_connected=lambda: False)
+        await bot.start_reply_tasks(reset_cursor=True)
+        try:
+            await _wait_until(lambda: bot.last_reply_id == 0)
+            for rid in (11, 12, 13):
+                store.add(rid, in_reply_to="u1")
+            # 未接続のため再生されずキュー/preparedに残る
+            await _wait_until(lambda: int(bot.last_reply_id) >= 13)
+            await asyncio.sleep(0.2)
+            assert played == []
+            await bot.stop_reply_tasks()
+            assert bot.reply_queue.empty()
+            assert bot.prepared_reply_queue.empty()
+            assert bot.last_reply_id is None
+            # 再入室後は挨拶だけ
+            bot.vc = SimpleNamespace(is_connected=lambda: True)
+            await bot.start_reply_tasks(reset_cursor=True)
+            await _wait_until(lambda: bot.last_reply_id == 13)
+            store.add(14)
+            await _wait_until(lambda: played == ["14"])
+        finally:
+            await bot.stop_reply_tasks()
+
+    asyncio.run(scenario())
+
+
+def test_transient_reconnect_keeps_queue_and_cursor():
+    async def scenario():
+        store = _FakeReplyStore()
+        bot, played = _make_reply_bot(store)
+        bot.vc = SimpleNamespace(is_connected=lambda: False)
+        await bot.start_reply_tasks(reset_cursor=True)
+        try:
+            await _wait_until(lambda: bot.last_reply_id == 0)
+            store.add(11, in_reply_to="u1")
+            await _wait_until(lambda: int(bot.last_reply_id) >= 11)
+            tasks = (bot._reply_poll_task, bot._reply_download_task,
+                     bot._reply_play_task)
+            # 人が残る切断からの再参加: 破棄せずタスクも作り直さない
+            await bot.start_reply_tasks(reset_cursor=False)
+            assert (bot._reply_poll_task, bot._reply_download_task,
+                    bot._reply_play_task) == tasks
+            assert int(bot.last_reply_id) == 11
+            bot.vc = SimpleNamespace(is_connected=lambda: True)
+            await _wait_until(lambda: played == ["11"])
+        finally:
+            await bot.stop_reply_tasks()
+
+    asyncio.run(scenario())
+
+
+def test_start_reset_while_tasks_alive_discards_unplayed():
+    async def scenario():
+        store = _FakeReplyStore()
+        bot, played = _make_reply_bot(store)
+        bot.vc = SimpleNamespace(is_connected=lambda: False)
+        await bot.start_reply_tasks(reset_cursor=True)
+        try:
+            await _wait_until(lambda: bot.last_reply_id == 0)
+            store.add(11, in_reply_to="u1")
+            await _wait_until(lambda: int(bot.last_reply_id) >= 11)
+            await asyncio.sleep(0.2)
+            # 退出検知が遅れて旧タスクが生きているまま新規参加しても
+            # リセットが適用され、未再生の11は再生されない
+            bot.vc = SimpleNamespace(is_connected=lambda: True)
+            await bot.start_reply_tasks(reset_cursor=True)
+            await _wait_until(lambda: bot.last_reply_id == 11)
+            store.add(12)  # 挨拶
+            await _wait_until(lambda: played == ["12"])
+        finally:
+            await bot.stop_reply_tasks()
+
+    asyncio.run(scenario())
+
+
+def test_stale_poll_result_after_rejoin_is_discarded():
+    async def scenario():
+        store = _FakeReplyStore()
+        store.add(10)
+        bot, played = _make_reply_bot(store)
+        release = asyncio.Event()
+        blocked = asyncio.Event()
+        real_fetch = store.fetch_replies
+
+        async def stubborn_fetch(after=None, wait=None):
+            if after is not None and int(after) == 10 \
+                    and not release.is_set():
+                blocked.set()
+                # キャンセルを無視して生き残るロングポーリングの模擬
+                while not release.is_set():
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        continue
+                return [{"id": "11", "text": "old",
+                         "in_reply_to": "u1"}], 11
+            return await real_fetch(after=after, wait=wait)
+
+        store.fetch_replies = stubborn_fetch
+        orig_cancel = bot._cancel_and_wait
+
+        async def short_cancel(tasks, timeout=10.0):
+            await orig_cancel(tasks, timeout=0.2)
+
+        bot._cancel_and_wait = short_cancel
+        await bot.start_reply_tasks(reset_cursor=True)
+        try:
+            await _wait_until(lambda: bot.last_reply_id == 10)
+            await asyncio.wait_for(blocked.wait(), timeout=5)
+            stale_poll = bot._reply_poll_task
+            # 退出: キャンセル待ち上限を超えて旧ポーリングが生き残る
+            await bot.stop_reply_tasks()
+            assert not stale_poll.done()
+            store.add(11, in_reply_to="u1")  # 不在中に届いた旧回答
+            await bot.start_reply_tasks(reset_cursor=True)
+            await _wait_until(lambda: bot.last_reply_id == 11)
+            store.add(12)  # 挨拶
+            await _wait_until(lambda: played == ["12"])
+            # 旧ポーリングが旧結果を持って戻っても投入・再生しない
+            release.set()
+            await asyncio.wait_for(stale_poll, timeout=5)
+            await asyncio.sleep(0.2)
+            assert played == ["12"]
+            assert bot.reply_queue.empty()
+            assert int(bot.last_reply_id) >= 12
+        finally:
+            release.set()
+            await bot.stop_reply_tasks()
+
+    asyncio.run(scenario())
+
+
+def test_barge_in_discarded_replies_do_not_replay():
+    async def scenario():
+        store = _FakeReplyStore()
+        bot, _played = _make_reply_bot(store)
+        bot.last_reply_id = 13
+        bot._current_reply = {"id": "11", "in_reply_to": "u1"}
+        bot._inflight_reply_ids.add("13")  # 合成中
+        bot._note_utterance_posted("u1")
+        bot.prepared_reply_queue.put_nowait(
+            ({"id": "12", "in_reply_to": "u1"}, Path("/nonexistent.wav")))
+        bot.discard_pending_replies()
+        # 合成中・prepared・未取得 (watermark以下)・旧発話への
+        # 続きはすべて破棄対象
+        assert bot._is_discarded_reply({"id": "13"})
+        assert bot._is_discarded_reply({"id": "12"})
+        assert bot._is_discarded_reply({"id": "10"})
+        assert bot._is_discarded_reply(
+            {"id": "14", "in_reply_to": "u1"})
+        # 割り込み発話への新しい回答は再生できる
+        assert not bot._is_discarded_reply(
+            {"id": "15", "in_reply_to": "u2"})
+
+    asyncio.run(scenario())
+
+
+def test_note_voice_state_members_saw_empty():
+    bot = make_bot()
+    bot._hybrid_joined = True
+    bot.note_voice_state_members([member(1)], bot_id=99)
+    assert not bot._saw_empty
+    bot.note_voice_state_members([member(99, bot=True)], bot_id=99)
+    assert bot._saw_empty

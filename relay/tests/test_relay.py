@@ -1611,5 +1611,216 @@ class KeepaliveAndUtteranceFallbackTest(unittest.TestCase):
         asyncio.run(run())
 
 
+class ReplySessionTest(unittest.TestCase):
+    """退出→再入室で前の回答を再生しない (世代ガード)。"""
+
+    def make_bot(self, bridge=None):
+        cfg = RelayConfig(discord_bot_token="x", voice_channel_id="123",
+                          bridge_token=TOKEN)
+        return VoiceBot(cfg, bridge=bridge)
+
+    def _store_bot(self):
+        store = _FakeReplyStore()
+        bot = self.make_bot(store)
+        bot.vc = SimpleNamespace(is_connected=lambda: True)
+        played = []
+
+        async def fake_play(reply, data):
+            played.append(str(reply["id"]))
+
+        bot.play_reply = fake_play
+        return store, bot, played
+
+    def test_leave_rejoin_plays_only_greeting(self):
+        async def run():
+            store, bot, played = self._store_bot()
+            store.add(10, in_reply_to="u0")
+            await bot.start_reply_tasks(reset_cursor=True)
+            try:
+                await _wait_until(lambda: bot.last_reply_id is not None and int(bot.last_reply_id) == 10)
+                store.add(11)  # 挨拶
+                await _wait_until(lambda: played == ["11"])
+                bot._note_utterance_posted("u1")
+                store.add(12, in_reply_to="u1")
+                await _wait_until(lambda: played == ["11", "12"])
+                await bot.stop_reply_tasks()
+                self.assertIsNone(bot.last_reply_id)
+                store.add(13, in_reply_to="u1")  # 不在中の旧回答
+                await bot.start_reply_tasks(reset_cursor=True)
+                await _wait_until(lambda: bot.last_reply_id is not None and int(bot.last_reply_id) == 13)
+                store.add(14)  # 挨拶
+                await _wait_until(lambda: played == ["11", "12", "14"])
+                store.add(15, in_reply_to="u1")  # 遅れて届く旧回答
+                await _wait_until(lambda: bot.last_reply_id is not None and int(bot.last_reply_id) >= 15)
+                await asyncio.sleep(0.2)
+                self.assertEqual(played, ["11", "12", "14"])
+            finally:
+                await bot.stop_reply_tasks()
+
+        asyncio.run(run())
+
+    def test_unplayed_discarded_on_leave(self):
+        async def run():
+            store, bot, played = self._store_bot()
+            bot.vc = SimpleNamespace(is_connected=lambda: False)
+            await bot.start_reply_tasks(reset_cursor=True)
+            try:
+                await _wait_until(lambda: bot.last_reply_id is not None and int(bot.last_reply_id) == 0)
+                for rid in (11, 12, 13):
+                    store.add(rid, in_reply_to="u1")
+                await _wait_until(lambda: bot.last_reply_id is not None and int(bot.last_reply_id) >= 13)
+                await asyncio.sleep(0.2)
+                self.assertEqual(played, [])
+                await bot.stop_reply_tasks()
+                self.assertTrue(bot.reply_queue.empty())
+                self.assertTrue(bot.prepared_reply_queue.empty())
+                self.assertIsNone(bot.last_reply_id)
+                bot.vc = SimpleNamespace(is_connected=lambda: True)
+                await bot.start_reply_tasks(reset_cursor=True)
+                await _wait_until(lambda: bot.last_reply_id is not None and int(bot.last_reply_id) == 13)
+                store.add(14)
+                await _wait_until(lambda: played == ["14"])
+            finally:
+                await bot.stop_reply_tasks()
+
+        asyncio.run(run())
+
+    def test_transient_reconnect_keeps_queue_and_cursor(self):
+        async def run():
+            store, bot, played = self._store_bot()
+            bot.vc = SimpleNamespace(is_connected=lambda: False)
+            await bot.start_reply_tasks(reset_cursor=True)
+            try:
+                await _wait_until(lambda: bot.last_reply_id is not None and int(bot.last_reply_id) == 0)
+                store.add(11, in_reply_to="u1")
+                await _wait_until(lambda: bot.last_reply_id is not None and int(bot.last_reply_id) >= 11)
+                tasks = (bot._reply_poll_task, bot._reply_download_task,
+                         bot._reply_play_task)
+                # 人が残る切断からの再参加: 破棄せず作り直さない
+                await bot.start_reply_tasks(reset_cursor=False)
+                self.assertEqual(
+                    (bot._reply_poll_task, bot._reply_download_task,
+                     bot._reply_play_task), tasks)
+                self.assertEqual(int(bot.last_reply_id), 11)
+                bot.vc = SimpleNamespace(is_connected=lambda: True)
+                await _wait_until(lambda: played == ["11"])
+            finally:
+                await bot.stop_reply_tasks()
+
+        asyncio.run(run())
+
+    def test_stale_poll_result_after_rejoin_is_discarded(self):
+        async def run():
+            store, bot, played = self._store_bot()
+            store.add(10)
+            release = asyncio.Event()
+            blocked = asyncio.Event()
+            real_fetch = store.fetch_replies
+
+            async def stubborn_fetch(after=None, wait=None):
+                if after is not None and int(after) == 10 \
+                        and not release.is_set():
+                    blocked.set()
+                    while not release.is_set():
+                        try:
+                            await release.wait()
+                        except asyncio.CancelledError:
+                            continue
+                    return [{"id": "11", "text": "old",
+                             "in_reply_to": "u1"}], "11"
+                return await real_fetch(after=after, wait=wait)
+
+            store.fetch_replies = stubborn_fetch
+            orig_timeout = voice_bot_module.CANCEL_WAIT_TIMEOUT_SECONDS
+            voice_bot_module.CANCEL_WAIT_TIMEOUT_SECONDS = 0.2
+            try:
+                await bot.start_reply_tasks(reset_cursor=True)
+                await _wait_until(lambda: bot.last_reply_id is not None and int(bot.last_reply_id) == 10)
+                await asyncio.wait_for(blocked.wait(), timeout=5)
+                stale_poll = bot._reply_poll_task
+                await bot.stop_reply_tasks()
+                self.assertFalse(stale_poll.done())
+                store.add(11, in_reply_to="u1")
+                await bot.start_reply_tasks(reset_cursor=True)
+                await _wait_until(lambda: bot.last_reply_id is not None and int(bot.last_reply_id) == 11)
+                store.add(12)  # 挨拶
+                await _wait_until(lambda: played == ["12"])
+                release.set()
+                await asyncio.wait_for(stale_poll, timeout=5)
+                await asyncio.sleep(0.2)
+                self.assertEqual(played, ["12"])
+                self.assertTrue(bot.reply_queue.empty())
+                self.assertGreaterEqual(int(bot.last_reply_id), 12)
+            finally:
+                release.set()
+                voice_bot_module.CANCEL_WAIT_TIMEOUT_SECONDS = orig_timeout
+                await bot.stop_reply_tasks()
+
+        asyncio.run(run())
+
+    def test_barge_in_discarded_replies_do_not_replay(self):
+        store, bot, _played = self._store_bot()
+        bot.last_reply_id = "13"
+        bot._current_reply = {"id": "11", "in_reply_to": "u1"}
+        bot._queued_reply_ids["13"] = None  # ダウンロード中
+        bot._note_utterance_posted("u1")
+        bot.prepared_reply_queue.put_nowait(
+            ({"id": "12", "in_reply_to": "u1"}, b"data"))
+        bot.discard_pending_replies()
+        self.assertTrue(bot._is_discarded_reply({"id": "13"}))
+        self.assertTrue(bot._is_discarded_reply({"id": "12"}))
+        self.assertTrue(bot._is_discarded_reply({"id": "10"}))
+        self.assertTrue(bot._is_discarded_reply(
+            {"id": "14", "in_reply_to": "u1"}))
+        self.assertFalse(bot._is_discarded_reply(
+            {"id": "15", "in_reply_to": "u2"}))
+
+    def test_note_voice_state_members_saw_empty(self):
+        bot = self.make_bot()
+        bot._joined = True
+        bot.note_voice_state_members(
+            [SimpleNamespace(id=1, bot=False)], bot_id=99)
+        self.assertFalse(bot._saw_empty)
+        bot.note_voice_state_members(
+            [SimpleNamespace(id=99, bot=True)], bot_id=99)
+        self.assertTrue(bot._saw_empty)
+
+
+class _FakeReplyStore:
+    """返答ストアの最小フェイク。"""
+
+    def __init__(self):
+        self.replies = []
+
+    @property
+    def latest(self):
+        return str(max((int(r["id"]) for r in self.replies), default=0))
+
+    def add(self, rid, in_reply_to=None):
+        reply = {"id": str(rid), "text": "x"}
+        if in_reply_to is not None:
+            reply["in_reply_to"] = in_reply_to
+        self.replies.append(reply)
+        return reply
+
+    async def fetch_replies(self, after=None, wait=None):
+        if after is None:
+            return [], self.latest
+        return ([r for r in self.replies if int(r["id"]) > int(after)],
+                self.latest)
+
+    async def download_reply(self, reply_id):
+        return make_wav(0.1)
+
+
+async def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("条件が満たされませんでした")
+
+
 if __name__ == "__main__":
     unittest.main()
