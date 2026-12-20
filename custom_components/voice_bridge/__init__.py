@@ -4,13 +4,13 @@ Audio hand-off for the Discord voice hybrid setup, exposed through Home
 Assistant's own authenticated REST API (no new port is opened, and
 nothing is posted to a Discord text channel):
 
-  POST /api/voice_bridge/utterance       multipart file=wav, name, seconds,
+  POST /api/voice_bridge/utterance       multipart file=wav/opus, name, seconds,
                                          user_id? (Discord user id;
                                          utterance items carry it back)
   GET  /api/voice_bridge/utterances?after=<id>&wait=<seconds>
                                          (wait: long poll, max 30s;
                                          replies/events accept it too)
-  GET  /api/voice_bridge/utterance/<id>  wav binary
+  GET  /api/voice_bridge/utterance/<id>  wav/opus binary
   POST /api/voice_bridge/reply           multipart file=wav|ogg-opus, text,
                                          in_reply_to?
   GET  /api/voice_bridge/replies?after=<id>
@@ -263,7 +263,7 @@ class UtteranceUploadView(_BaseView):
 
     async def post(self, request: web.Request) -> web.Response:
         try:
-            data, fields, _filename = await _read_multipart(request)
+            data, fields, filename = await _read_multipart(request)
             key = _request_idempotency_key(
                 request, fields.get("idempotency_key"))
             item = await request.app["hass"].async_add_executor_job(
@@ -274,6 +274,7 @@ class UtteranceUploadView(_BaseView):
                     fields.get("client_id") or None,
                     user_id=fields.get("user_id") or None,
                     idempotency_key=key,
+                    filename=filename,
                 )
             )
         except StorageError as err:
@@ -285,6 +286,8 @@ class UtteranceUploadView(_BaseView):
                 "id": item["id"],
                 "created_at": item["created_at"],
                 "user_id": item.get("user_id"),
+                "filename": item.get("filename"),
+                "content_type": item.get("content_type"),
             }
         )
 

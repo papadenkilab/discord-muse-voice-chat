@@ -4,7 +4,8 @@ HAアドオン版 voice_bot.py の hybrid モードを中継アプリ用に切�
 - 対象VCにBot以外のメンバーがいる間だけ参加する (入退室検知。
   参加時に joined、全員退出で退出して left を記録)
 - 話者ごとにVADで発話を区切る (既定Silero、無ければエネルギーVAD)
-- 発話音声 (16kHzモノラルwav) をストアへ登録し、ワーカーが
+- 発話音声 (16kHzモノラル、ffmpegがあればopus 24kbpsに圧縮、
+  無ければwav) をストアへ登録し、ワーカーが
   voice_bridge互換API経由で取得して文字起こし・返答合成する
 - 返答音声 (opus/wav) をストアから取得してVCで再生する。
   再生は audio_decode で自前デコードするため ffmpeg 不要
@@ -22,6 +23,7 @@ import io
 import logging
 import os
 import shutil
+import subprocess
 import signal
 import sys
 import tempfile
@@ -67,6 +69,45 @@ _FFMPEG_ENV_KEYS = ("PATH", "PATHEXT", "SystemRoot", "WINDIR",
 def _ffmpeg_env(environ=None) -> dict:
     source = os.environ if environ is None else environ
     return {k: source[k] for k in _FFMPEG_ENV_KEYS if k in source}
+
+
+# 発話opus圧縮のビットレート。16kHzモノラルwav (約32KB/秒) が
+# 約3KB/秒になり、Tailscale等の細い経路でダウンロードが約1/10になる。
+# 文字起こし用途では24kbpsで十分 (返答側は32kbps)。
+UTTERANCE_OPUS_BITRATE = "24k"
+
+
+def encode_utterance_opus(wav_bytes: bytes,
+                          ffmpeg_bin: str | None = None) -> bytes | None:
+    """16kHzモノラルwavをopus (Ogg, 24kbps) に圧縮する。
+
+    ffmpegが無い/失敗/圧縮しても小さくならない場合はNoneを返し、
+    呼び出し側がwavのまま登録する。
+    """
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error",
+             "-protocol_whitelist", "pipe",
+             "-i", "pipe:0",
+             "-c:a", "libopus", "-b:a", UTTERANCE_OPUS_BITRATE,
+             "-ac", "1", "-ar", "16000", "-application", "voip",
+             "-f", "ogg", "pipe:1"],
+            input=wav_bytes, capture_output=True, timeout=15,
+            env=_ffmpeg_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0 or not result.stdout:
+        return None
+    if len(result.stdout) >= len(wav_bytes):
+        return None
+    if result.stdout[0:4] != b"OggS" \
+            or b"OpusHead" not in result.stdout[:128]:
+        return None
+    return result.stdout
 
 
 def display_name_of(user) -> str:
@@ -473,14 +514,24 @@ class VoiceBot:
                 print(f"[relay] {seconds:.1f}秒の発話を登録します",
                       flush=True)
                 wav = self.pcm_to_wav(pcm)
+                audio, filename = wav, "utterance.wav"
+                if self.cfg.utterance_format in ("auto", "opus"):
+                    opus = await asyncio.to_thread(
+                        encode_utterance_opus, wav)
+                    if opus is not None:
+                        audio, filename = opus, "utterance.opus"
+                    elif self.cfg.utterance_format == "opus":
+                        print("[relay] opus圧縮できないためwavで"
+                              "登録します (ffmpeg確認)", flush=True)
                 client_id = uuid.uuid4().hex
                 utterance_id = await self._with_retry(
                     "発話登録",
                     lambda: self.bridge.post_utterance(
-                        name, seconds, wav, client_id=client_id,
-                        user_id=str(uid)))
-                print(f"[relay] 発話を登録しました (id={utterance_id})",
-                      flush=True)
+                        name, seconds, audio, client_id=client_id,
+                        user_id=str(uid), filename=filename))
+                print(f"[relay] 発話を登録しました (id={utterance_id}, "
+                      f"{filename.rsplit('.', 1)[-1]} "
+                      f"{len(audio) / 1024:.1f}KB)", flush=True)
             except Exception:  # noqa: BLE001 - 1発話の失敗で落とさない
                 log.exception("発話登録でエラー")
             finally:

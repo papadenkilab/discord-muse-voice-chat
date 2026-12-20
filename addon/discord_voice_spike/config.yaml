@@ -29,6 +29,7 @@ options:
   debug_log_content: false
   barge_in_enabled: true
   vad_engine: silero
+  utterance_format: auto
   vad_silence_seconds: 0
   record_seconds: 15
   cleanup_unused_models: true
@@ -49,6 +50,7 @@ schema:
   debug_log_content: bool
   barge_in_enabled: bool
   vad_engine: list(silero|energy)
+  utterance_format: list(auto|opus|wav)
   vad_silence_seconds: float(0,1)
   record_seconds: int(5,120)
   cleanup_unused_models: bool

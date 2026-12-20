@@ -69,6 +69,8 @@ def options_to_env(options: dict) -> dict[str, str]:
         # 旧設定に項目が無ければ既定ON
         "BARGE_IN_ENABLED": "1" if options.get("barge_in_enabled", True) else "0",
         "VAD_ENGINE": str(options.get("vad_engine") or "silero").strip(),
+        "UTTERANCE_FORMAT": str(
+            options.get("utterance_format") or "auto").strip().lower(),
         "VAD_SILENCE_SECONDS": str(options.get("vad_silence_seconds") or 0),
         "RECORD_SECONDS": str(options.get("record_seconds") or 15),
         "SPIKE_OUT_DIR": OUT_DIR,

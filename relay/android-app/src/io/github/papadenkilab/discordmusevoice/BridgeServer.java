@@ -964,10 +964,14 @@ public class BridgeServer {
                 BridgeStore.Item item = store.addUtterance(
                         mp.fileBytes, mp.fields.getOrDefault("name", ""),
                         seconds, userId, mp.fields.get("client_id"),
-                        idempotencyKey(req, mp.fields.get("idempotency_key")));
+                        idempotencyKey(req, mp.fields.get("idempotency_key")),
+                        mp.filename);
                 json(req, out, 200, "{\"id\":"
                         + BridgeStore.jsonString(String.valueOf(item.id))
-                        + ",\"created_at\":" + BridgeStore.jsonString(item.createdAt) + "}");
+                        + ",\"created_at\":" + BridgeStore.jsonString(item.createdAt)
+                        + ",\"filename\":" + BridgeStore.jsonString(item.filename)
+                        + ",\"content_type\":"
+                        + BridgeStore.jsonString(item.contentType) + "}");
             } else if ("/voice_bridge/reply".equals(req.path)) {
                 Multipart mp = parseMultipart(req.body,
                         req.headers.getOrDefault("content-type", ""));

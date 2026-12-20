@@ -11,3 +11,6 @@ configuration:
   mode:
     name: Mode
     description: hybrid (VM worker), conversation (on-device), or spike (testing).
+  utterance_format:
+    name: Utterance format
+    description: Utterance audio format in hybrid mode. auto/opus compresses to Opus 24kbps with ffmpeg (falls back to WAV), wav sends uncompressed. The worker must accept both.

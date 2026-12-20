@@ -80,7 +80,7 @@ def test_retry_and_client_id_stable(monkeypatch):
 
     class FakeBridge:
         async def post_utterance(self, name, seconds, wav, client_id=None,
-                                 user_id=None):
+                                 user_id=None, filename="utterance.wav"):
             calls.append(client_id)
             seen.append((name, user_id))
             if len(calls) < 3:
@@ -862,3 +862,27 @@ def test_voice_bridge_sends_idempotency_key():
     assert fields["client_id"] == "utt-key-1"
     assert fields["idempotency_key"] == "utt-key-1"
     assert sent[-1][2]["Idempotency-Key"] == "utt-key-1"
+
+
+def test_encode_utterance_opus_fallback():
+    import io
+    import shutil
+    import wave as wave_module
+    buf = io.BytesIO()
+    with wave_module.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x10" * 16000)
+    wav = buf.getvalue()
+    assert voice_bot.encode_utterance_opus(wav, ffmpeg_bin="/nonexistent") is None
+    assert voice_bot.encode_utterance_opus(b"not wav") is None
+    if shutil.which("ffmpeg"):
+        opus = voice_bot.encode_utterance_opus(wav)
+        assert opus is not None and opus[:4] == b"OggS"
+        assert len(opus) < len(wav) // 4
+    # options -> env
+    env = run_addon.options_to_env({"utterance_format": "wav"})
+    assert env["UTTERANCE_FORMAT"] == "wav"
+    env = run_addon.options_to_env({})
+    assert env["UTTERANCE_FORMAT"] == "auto"

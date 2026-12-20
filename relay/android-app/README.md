@@ -1,4 +1,4 @@
-# Discord Muse Voice Androidアプリ v0.1.1
+# Discord Muse Voice Androidアプリ v0.1.2
 
 Android端末単体で Discord ボイスチャンネルに参加し、発話・返答・
 入退室イベントを voice_bridge 互換APIで中継する常駐アプリ。
@@ -7,11 +7,13 @@ Android端末単体で Discord ボイスチャンネルに参加し、発話・�
 (Android 10 / API 29 以降必須)。VC参加は arm64・API29+ のみで、
 それ以外はAPIサーバーのみ動く。
 
-**実機確認済み範囲**（2026-12-20）: Pixel 8a＋Tailscale経由で、VC参加・挨拶・復唱・Muse返答まで通しで確認済みです。
+**実機確認済み範囲**（2026-12-20）: Pixel 8a＋Tailscale経由で、VC参加・挨拶・復唱・Muse返答まで通しで確認済みです（v0.1.1）。
+
+v0.1.2: 発話音声をopus 24kbps（Ogg）に圧縮して登録するよう変更（wavの約1/10）。MediaCodecでエンコードし、失敗時はwavへフォールバックします。ワーカー側もopus対応が必要です。この変更は実機未確認です。
 
 v0.1.1: Voice Gatewayのendpointパス（チャンネルID）を保持するよう修正し、接続時404を解消。ログの保存・共有ボタン追加、画面復帰時にトークン表示を自動で隠すようにしました。
 
-成果物: `dist/discord-muse-voice-v0.1.1.apk`
+成果物: `dist/discord-muse-voice-v0.1.2.apk`
 (リリース署名、minSdk 26 / targetSdk 34)
 
 ## v0.1（初版）

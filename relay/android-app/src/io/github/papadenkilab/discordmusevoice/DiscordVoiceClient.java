@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit;
  *   aead_aes256_gcm_rtpsize。
  * - DAVE E2EE: DaveManager (libdave-jvm / 公式 libdave) 経由。
  * - 受信: DAVE復号 -> Opusデコード (MediaCodec) -> エネルギーVADで区切り
- *   -> 16kHzモノラルwavを BridgeStore へ utterance 登録。
+ *   -> 16kHzモノラルopus (失敗時wav) を BridgeStore へ utterance 登録。
  * - 送信: BridgeStore の reply (wav / Ogg Opus) をデコードして再生。
  *   再生中の割り込み発話で停止し、未再生の返答を破棄する。
  * - joined / left イベントを BridgeStore へ登録。
@@ -1187,13 +1187,23 @@ final class DiscordVoiceClient {
                 if (name == null || name.isEmpty()) {
                     name = "unknown";
                 }
+                // 発話はopus 24kbpsに圧縮して登録する (wavの約1/10)。
+                // 失敗時はwavへフォールバックする。
+                byte[] opus = OpusCodec.encodeUtterance16kMono(
+                        Vad.pcm48kStereoTo16kMono(pcm));
+                byte[] audio = opus != null
+                        ? opus : Vad.pcmToWav16kMono(pcm);
                 BridgeStore.Item stored = store.addUtterance(
-                        Vad.pcmToWav16kMono(pcm), name, seconds,
-                        Long.toUnsignedString(userId), null);
+                        audio, name, seconds,
+                        Long.toUnsignedString(userId), null, null,
+                        opus != null ? "utterance.opus" : "utterance.wav");
                 // 名前・ユーザーIDはログに出さない
                 LogStore.add("[discord] "
                         + String.format("%.1f", seconds)
-                        + "秒の発話を登録しました (id=" + stored.id + ")");
+                        + "秒の発話を登録しました (id=" + stored.id + ", "
+                        + (opus != null ? "opus " : "wav ")
+                        + String.format("%.1f", audio.length / 1024.0)
+                        + "KB)");
             } catch (InterruptedException e) {
                 return;
             } catch (Exception e) {

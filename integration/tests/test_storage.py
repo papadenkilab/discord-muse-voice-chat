@@ -195,9 +195,10 @@ def test_reply_rejects_non_opus_ogg_and_garbage(store):
         store.add_reply(b"not audio at all........", "x", None)
 
 
-def test_utterance_rejects_opus(store):
-    with pytest.raises(StorageError):
-        store.add_utterance(make_opus(), "alice", 1.0)
+def test_utterance_accepts_opus(store):
+    # 発話のopus圧縮送信に対応したため受け付ける
+    item = store.add_utterance(make_opus(), "alice", 1.0)
+    assert item["content_type"] == "audio/opus"
 
 
 def test_opus_prune_removes_file(tmp_path):
@@ -775,3 +776,24 @@ def test_manifest_no_placeholder_documentation():
     assert "documentation" not in manifest  # no fake placeholder URL
     assert manifest["iot_class"] == "local_push"
     assert manifest["version"] == "0.1"
+
+
+def test_opus_utterance_round_trip(tmp_path):
+    store = VoiceBridgeStore(tmp_path)
+    opus = (b"OggS" + b"\x00" * 23 + b"OpusHead" + b"\x01\x01"
+            + b"\x00" * 20)
+    item = store.add_utterance(opus, "alice", 1.0,
+                               filename="utterance.opus")
+    assert item["filename"] == f"{item['id']}.opus"
+    assert item["content_type"] == "audio/opus"
+    items, _ = store.list_after("utterances", "0")
+    assert items[0]["filename"] == f"{item['id']}.opus"
+    assert items[0]["content_type"] == "audio/opus"
+    # wavも従来どおり、不正形式は拒否
+    wav_item = store.add_utterance(make_wav(), "bob", 1.0)
+    assert wav_item["content_type"] == "audio/wav"
+    try:
+        store.add_utterance(b"not audio", "alice", 1.0)
+        raise AssertionError("不正形式が通った")
+    except StorageError:
+        pass

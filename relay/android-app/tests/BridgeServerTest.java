@@ -129,8 +129,28 @@ public class BridgeServerTest {
                 new String[][]{{"name", "x"}});
         r = req("POST", "/api/voice_bridge/utterance", TOKEN,
                 "multipart/form-data; boundary=" + boundary, mp);
-        check("non-wav utterance rejected", r.status == 400
-                && r.body.contains("not a wav file"));
+        check("non-audio utterance rejected", r.status == 400
+                && r.body.contains("not a wav or ogg opus file"));
+
+        // utterance 投稿 (ogg opus) と取得
+        byte[] uttOpus = makeOggOpus();
+        mp = multipart(boundary, "utterance.opus", uttOpus,
+                new String[][]{{"name", "圧縮話者"}, {"seconds", "2"},
+                        {"client_id", "utt-opus-1"}});
+        r = req("POST", "/api/voice_bridge/utterance", TOKEN,
+                "multipart/form-data; boundary=" + boundary, mp);
+        check("opus utterance post ok", r.status == 200
+                && r.body.contains("\"content_type\":\"audio/opus\""));
+        String opusUttId = extractId(r.body);
+        fr = reqBytes("GET", "/api/voice_bridge/utterance/" + opusUttId,
+                TOKEN, null, null);
+        check("opus utterance file roundtrip", fr.status == 200
+                && fr.bytes.length == uttOpus.length
+                && fr.contentType.contains("audio/opus"));
+        r = req("GET", "/api/voice_bridge/utterances?after=0", TOKEN,
+                null, null);
+        check("opus utterance listed with filename",
+                r.body.contains("\"filename\":\"" + opusUttId + ".opus\""));
 
         // reply 投稿 (ogg opus) と取得
         byte[] opus = makeOggOpus();
@@ -439,7 +459,7 @@ public class BridgeServerTest {
         File keep1 = new File(uttDir, "notes.txt");
         File keep2 = new File(uttDir, "12345.txt");
         File keep3 = new File(uttDir, "0123.wav");
-        File keep4 = new File(uttDir, "999.ogg");
+        File keep4 = new File(uttDir, "999.mp3");
         for (File f : new File[]{keep1, keep2, keep3, keep4}) {
             Files.write(f.toPath(), new byte[10]);
         }

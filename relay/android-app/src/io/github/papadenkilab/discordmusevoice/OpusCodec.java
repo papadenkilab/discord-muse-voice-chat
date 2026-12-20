@@ -183,6 +183,113 @@ final class OpusCodec {
         }
     }
 
+    /**
+     * 発話 (16kHz/16bit/モノラルPCM) をopus 24kbpsのOggバイト列にする。
+     * wav (約32KB/秒) が約3KB/秒になり、ワーカーのダウンロードが
+     * 約1/10になる。API 29未満・失敗時はnull (呼び出し側がwavで登録)。
+     * 発話確定後に呼ぶ想定で、録音・VADのタイミングには影響しない。
+     */
+    static byte[] encodeUtterance16kMono(byte[] pcm16kMono) {
+        if (!isAvailable() || pcm16kMono == null
+                || pcm16kMono.length < 640) {
+            return null;
+        }
+        final int frameBytes = 320 * 2; // 20ms @16kHz mono
+        MediaCodec codec = null;
+        try {
+            MediaFormat format = MediaFormat.createAudioFormat(
+                    MIME, 16000, 1);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 24_000);
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, frameBytes);
+            codec = MediaCodec.createEncoderByType(MIME);
+            codec.configure(format, null, null,
+                    MediaCodec.CONFIGURE_FLAG_ENCODE);
+            codec.start();
+            List<byte[]> packets = new ArrayList<>();
+            byte[] opusHead = null;
+            int preSkip = 312; // libopus標準のエンコーダ遅延 (48kHz換算)
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            int offset = 0;
+            boolean inputDone = false;
+            boolean outputDone = false;
+            long deadline = System.nanoTime() + 10_000_000_000L;
+            while (!outputDone) {
+                if (System.nanoTime() > deadline) return null;
+                if (!inputDone) {
+                    int inIndex = codec.dequeueInputBuffer(10_000);
+                    if (inIndex >= 0) {
+                        ByteBuffer in = codec.getInputBuffer(inIndex);
+                        in.clear();
+                        if (offset >= pcm16kMono.length) {
+                            codec.queueInputBuffer(inIndex, 0, 0,
+                                    (long) offset / 2 * 1_000_000L / 16000,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        } else {
+                            int chunk = Math.min(frameBytes,
+                                    pcm16kMono.length - offset);
+                            // 最終フレームは無音で20msに揃える
+                            byte[] frame = new byte[frameBytes];
+                            System.arraycopy(pcm16kMono, offset, frame, 0,
+                                    chunk);
+                            in.put(frame);
+                            codec.queueInputBuffer(inIndex, 0, frameBytes,
+                                    (long) offset / 2 * 1_000_000L / 16000, 0);
+                            offset += chunk;
+                        }
+                    }
+                }
+                int outIndex = codec.dequeueOutputBuffer(info, 10_000);
+                if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat outFormat = codec.getOutputFormat();
+                    ByteBuffer csd0 = outFormat.getByteBuffer("csd-0");
+                    if (csd0 != null && csd0.remaining() >= 19) {
+                        opusHead = new byte[csd0.remaining()];
+                        csd0.get(opusHead);
+                        preSkip = (opusHead[10] & 0xFF)
+                                | ((opusHead[11] & 0xFF) << 8);
+                    }
+                    continue;
+                }
+                if (outIndex < 0) continue;
+                ByteBuffer buf = codec.getOutputBuffer(outIndex);
+                if (buf != null && info.size > 0
+                        && (info.flags
+                                & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                    byte[] packet = new byte[info.size];
+                    buf.position(info.offset);
+                    buf.get(packet);
+                    packets.add(packet);
+                }
+                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    outputDone = true;
+                }
+                codec.releaseOutputBuffer(outIndex, false);
+            }
+            if (packets.isEmpty()) return null;
+            if (opusHead == null) {
+                opusHead = OggOpusMuxer.opusHead16kMono(preSkip);
+            }
+            long totalSamples48k = (long) pcm16kMono.length / 2 * 3;
+            byte[] ogg = OggOpusMuxer.mux(opusHead, packets, 960, preSkip,
+                    totalSamples48k);
+            // wavより小さくならないなら圧縮の意味がない
+            if (ogg == null || ogg.length >= pcm16kMono.length + 44) {
+                return null;
+            }
+            return ogg;
+        } catch (Exception e) {
+            LogStore.add("[discord] 発話opus圧縮に失敗したためwavで"
+                    + "登録します: " + e.getMessage());
+            return null;
+        } finally {
+            if (codec != null) {
+                try { codec.stop(); } catch (Exception ignored) { }
+                try { codec.release(); } catch (Exception ignored) { }
+            }
+        }
+    }
+
     /** 返答再生用のエンコーダ。20ms PCM を入れて Opus パケットを取り出す。 */
     static final class Encoder {
         private MediaCodec codec;

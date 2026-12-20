@@ -120,6 +120,7 @@ bash setup_termux.sh   # davey のソースビルドで10〜20分かかる場合
 | `vad_engine` | `silero` | `silero` (要 sherpa-onnx、無ければ自動で energy) / `energy` |
 | `vad_silence_seconds` | `0` (自動) | 無音確定秒数 |
 | `barge_in_enabled` | `true` | 割り込み発話で再生停止 |
+| `utterance_format` | `auto` | 発話の登録形式。auto/opusはffmpegがあればopus 24kbpsに圧縮（無ければwav）、wavは無圧縮 |
 | `tls_cert_file` / `tls_key_file` | 空 | 両方指定で HTTPS 待ち受け |
 
 環境変数でも上書きできる (`DISCORD_BOT_TOKEN`, `VOICE_CHANNEL_ID`,
@@ -239,6 +240,8 @@ PyNaCl 1.5.0)。版を上げると DAVE 復号パッチが壊れる可能性が�
 - libopus による opus 実デコード再生は未検証
   (パケット抽出は実 opus ファイルで確認済み、デコード経路は
   ダミーデコーダで確認)
+- 発話のopus圧縮 (utterance_format) は単体テストとローカル往復のみ
+  確認済みで、実Discord接続での確認は未検証
 
 ## サードパーティ
 

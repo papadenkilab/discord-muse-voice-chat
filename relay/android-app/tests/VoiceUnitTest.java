@@ -10,7 +10,7 @@ import java.util.Map;
  * Discord VC参加まわりの純Java部分のデスクトップ単体テスト (APK外)。
  * 実行:
  *   javac -encoding UTF-8 -d /tmp/vt \
- *     src/io/github/papadenkilab/discordmusevoice/{Json,WsClient,VoiceIp,XChaCha20Poly1305,TransportCrypto,Vad,ReplyAudio,Rtp,PcmNormalize,RtpReplay,LogStore}.java \
+ *     src/io/github/papadenkilab/discordmusevoice/{Json,WsClient,VoiceIp,XChaCha20Poly1305,TransportCrypto,Vad,ReplyAudio,Rtp,PcmNormalize,RtpReplay,LogStore,OggOpusMuxer}.java \
  *     tests/stubs/android/util/Log.java tests/VoiceUnitTest.java
  *   java -cp /tmp/vt io.github.papadenkilab.discordmusevoice.VoiceUnitTest
  */
@@ -35,6 +35,7 @@ public class VoiceUnitTest {
         testJsonStrictness();
         testVoiceIp();
         testLogRedact();
+        testOggOpusMuxer();
         System.out.println("passed=" + passed + " failed=" + failed);
         if (failed > 0) System.exit(1);
     }
@@ -585,5 +586,50 @@ public class VoiceUnitTest {
         check("log redact ipv6/ipv4 forms", allRedacted);
         check("log redact keeps time",
                 LogStore.redact("at 12:34:56 ok").equals("at 12:34:56 ok"));
+    }
+
+    private static void testOggOpusMuxer() {
+        java.util.List<byte[]> packets = new java.util.ArrayList<>();
+        packets.add(new byte[]{(byte) 0xfc, 1, 2, 3});
+        packets.add(new byte[300]); // 255超えパケットのセグメント分割
+        packets.add(new byte[]{(byte) 0xfc, 9});
+        byte[] ogg = OggOpusMuxer.mux(
+                OggOpusMuxer.opusHead16kMono(312), packets, 960, 312,
+                960L * 3);
+        check("ogg mux not null", ogg != null);
+        check("ogg mux magic", ogg[0] == 'O' && ogg[1] == 'g'
+                && ogg[2] == 'g' && ogg[3] == 'S');
+        String head = new String(ogg, 0, Math.min(ogg.length, 128),
+                StandardCharsets.ISO_8859_1);
+        check("ogg mux OpusHead", head.contains("OpusHead"));
+        // 全ページのCRC検証 + 最終ページEOS
+        int pos = 0;
+        int pages = 0;
+        boolean crcOk = true;
+        boolean eos = false;
+        while (pos + 27 <= ogg.length) {
+            int segments = ogg[pos + 26] & 0xFF;
+            int bodyLen = 0;
+            for (int i = 0; i < segments; i++) {
+                bodyLen += ogg[pos + 27 + i] & 0xFF;
+            }
+            int pageLen = 27 + segments + bodyLen;
+            byte[] page = Arrays.copyOfRange(ogg, pos, pos + pageLen);
+            int stored = (page[22] & 0xFF) | ((page[23] & 0xFF) << 8)
+                    | ((page[24] & 0xFF) << 16) | (page[25] << 24);
+            page[22] = page[23] = page[24] = page[25] = 0;
+            if (OggOpusMuxer.oggCrc(page, 0, page.length) != stored) {
+                crcOk = false;
+            }
+            eos = (ogg[pos + 5] & 0x04) != 0;
+            pos += pageLen;
+            pages++;
+        }
+        check("ogg mux pages", pages == 5 && pos == ogg.length);
+        check("ogg mux crc", crcOk);
+        check("ogg mux eos on last page", eos);
+        check("ogg mux empty packets null",
+                OggOpusMuxer.mux(OggOpusMuxer.opusHead16kMono(0),
+                        new java.util.ArrayList<>(), 960, 0, 0) == null);
     }
 }

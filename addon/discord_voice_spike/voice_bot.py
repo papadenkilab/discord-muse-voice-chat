@@ -149,6 +149,42 @@ def minimal_ffmpeg_env() -> dict[str, str]:
             if k in os.environ}
 
 
+UTTERANCE_OPUS_BITRATE = "24k"
+
+
+def encode_utterance_opus(wav_bytes: bytes,
+                          ffmpeg_bin: str | None = None) -> bytes | None:
+    """16kHzモノラルwavをopus (Ogg, 24kbps) に圧縮する。
+
+    ffmpegが無い/失敗/小さくならない場合はNone (wavのまま送る)。
+    アドオンイメージにはffmpeg同梱済み (Dockerfile)。
+    """
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error",
+             "-protocol_whitelist", "pipe",
+             "-i", "pipe:0",
+             "-c:a", "libopus", "-b:a", UTTERANCE_OPUS_BITRATE,
+             "-ac", "1", "-ar", "16000", "-application", "voip",
+             "-f", "ogg", "pipe:1"],
+            input=wav_bytes, capture_output=True, timeout=15,
+            env=minimal_ffmpeg_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0 or not result.stdout:
+        return None
+    if len(result.stdout) >= len(wav_bytes):
+        return None
+    if result.stdout[0:4] != b"OggS" \
+            or b"OpusHead" not in result.stdout[:128]:
+        return None
+    return result.stdout
+
+
 class FfmpegPcmReader:
     """ffmpeg を最小環境で起動し、PCMフレームを読む中核部分。
 
@@ -888,22 +924,34 @@ class VoiceBot:
 
     async def post_audio(self, name: str, pcm: bytes, seconds: float,
                          user_id=None) -> None:
-        """hybrid: 発話wavを voice_bridge API へPOSTする (再試行あり)。
+        """hybrid: 発話音声を voice_bridge API へPOSTする (再試行あり)。
 
         user_id はVMワーカーの許可リストID方式判定用に名前と合わせて
         送る (表示名だけでは同名・改名で判定が崩れるため)。
         """
         wav = self.pcm_to_wav(pcm)
+        audio, filename = wav, "utterance.wav"
+        utterance_format = os.environ.get(
+            "UTTERANCE_FORMAT", "auto").strip().lower()
+        if utterance_format in ("auto", "opus"):
+            opus = await asyncio.to_thread(encode_utterance_opus, wav)
+            if opus is not None:
+                audio, filename = opus, "utterance.opus"
+            elif utterance_format == "opus":
+                print("[voice-bot] opus圧縮できないためwavで送信します",
+                      flush=True)
         client_id = uuid.uuid4().hex
         try:
             utterance_id = await self._with_retry(
                 "発話送信",
                 lambda: self.bridge.post_utterance(
-                    name, seconds, wav, client_id=client_id,
-                    user_id=user_id,
+                    name, seconds, audio, client_id=client_id,
+                    user_id=user_id, filename=filename,
                 ),
             )
-            print(f"[voice-bot] 発話を送信しました (id={utterance_id})", flush=True)
+            print(f"[voice-bot] 発話を送信しました (id={utterance_id}, "
+                  f"{filename.rsplit('.', 1)[-1]} "
+                  f"{len(audio) / 1024:.1f}KB)", flush=True)
         except Exception as e:  # noqa: BLE001 - 失敗しても常駐は落とさない
             print(f"[voice-bot] 発話送信エラー (voice_bridge): {e}", flush=True)
 

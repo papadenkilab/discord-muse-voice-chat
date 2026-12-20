@@ -16,7 +16,7 @@ idempotency_key と client_id の両方を見る。旧統合では
 無視される)。再送時は呼び出し側が同じ client_id を渡すこと。
 
 API:
-- POST /voice_bridge/utterance  multipart file=wav,name,user_id,seconds
+- POST /voice_bridge/utterance  multipart file=wav/opus,name,user_id,seconds
        -> {"id": ...}。user_id はVMワーカーの発話者許可リスト
        (ID方式) 判定用。表示名だけでは同名・改名で判定が崩れるため
        両方送る (ログには出さない)
@@ -167,10 +167,11 @@ class VoiceBridgeClient:
             raise VoiceBridgeError(f"{method} {path} に接続できません: {e!r}") from e
 
     async def post_utterance(
-        self, name: str, seconds: float, wav_bytes: bytes,
+        self, name: str, seconds: float, audio_bytes: bytes,
         client_id: str | None = None, user_id=None,
+        filename: str = "utterance.wav",
     ):
-        """発話wav (16kHzモノラル) を送信し、割り当てられたIDを返す。
+        """発話音声 (16kHzモノラルwav/opus) を送信し、IDを返す。
 
         user_id (DiscordユーザーID) はVMワーカーの許可リストID方式の
         判定用に送る。未指定なら送らない (旧呼び出し互換)。
@@ -178,8 +179,11 @@ class VoiceBridgeClient:
         import aiohttp
 
         form = aiohttp.FormData()
+        content_type = ("audio/opus" if filename.endswith(".opus")
+                        else "audio/wav")
         form.add_field(
-            "file", wav_bytes, filename="utterance.wav", content_type="audio/wav"
+            "file", audio_bytes, filename=filename,
+            content_type=content_type
         )
         form.add_field("name", name)
         if user_id is not None and str(user_id).strip():

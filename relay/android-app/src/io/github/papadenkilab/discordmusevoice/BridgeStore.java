@@ -205,8 +205,8 @@ public class BridgeStore {
     }
 
     /**
-     * 自分が生成するファイル名か (utterances: "<id>.wav"、
-     * replies: "<id>.wav" / ".ogg" / ".opus"。id は先行ゼロなしの
+     * 自分が生成するファイル名か (utterances/replies とも
+     * "<id>.wav" / ".ogg" / ".opus"。id は先行ゼロなしの
      * 正の10進数)。孤児掃除と ID 走査はこの名前だけを対象にする。
      * 保存先に無関係なファイルが置かれていても消さないため。
      * @return 生成名なら ID、それ以外は -1
@@ -216,10 +216,8 @@ public class BridgeStore {
         int dot = name.lastIndexOf('.');
         if (dot <= 0) return -1;
         String ext = name.substring(dot + 1);
-        boolean extOk = "utterances".equals(kind)
-                ? "wav".equals(ext)
-                : ("wav".equals(ext) || "ogg".equals(ext)
-                        || "opus".equals(ext));
+        boolean extOk = "wav".equals(ext) || "ogg".equals(ext)
+                || "opus".equals(ext);
         if (!extOk) return -1;
         String digits = name.substring(0, dot);
         if (digits.length() > 19 || digits.charAt(0) == '0') return -1;
@@ -507,14 +505,23 @@ public class BridgeStore {
                                           String clientId,
                                           String idempotencyKey)
             throws StorageException, IOException {
+        return addUtterance(data, name, seconds, userId, clientId,
+                idempotencyKey, null);
+    }
+
+    public synchronized Item addUtterance(byte[] data, String name,
+                                          double seconds, String userId,
+                                          String clientId,
+                                          String idempotencyKey,
+                                          String filename)
+            throws StorageException, IOException {
         String key = resolveIdempotencyKey(clientId, idempotencyKey);
         // 重複判定は本文検証より先。再送本文が壊れていても既存を返す。
         Item existing = findDuplicate("utterances", key);
         if (existing != null) return existing;
-        checkSize(data);
-        if (!isWav(data)) throw new StorageException("not a wav file");
-        validateWavHeader(data);
-        Item item = addFile("utterances", data, "wav", "audio/wav");
+        // 発話はwavに加えてOgg Opus (圧縮登録) も受け付ける
+        String[] fmt = detectReplyFormat(data, filename);
+        Item item = addFile("utterances", data, fmt[0], fmt[1]);
         item.name = cap(name, MAX_NAME_CHARS);
         item.seconds = sanitizeSeconds(seconds);
         item.userId = sanitizeUserId(userId);
@@ -790,6 +797,10 @@ public class BridgeStore {
         if ("utterances".equals(kind)) {
             sb.append(",\"name\":").append(jsonString(item.name == null ? "" : item.name));
             sb.append(",\"seconds\":").append(jsonNumber(item.seconds));
+            sb.append(",\"filename\":").append(jsonString(
+                    item.filename == null ? item.id + ".wav" : item.filename));
+            sb.append(",\"content_type\":").append(jsonString(
+                    item.contentType == null ? "audio/wav" : item.contentType));
             if (item.userId != null) {
                 sb.append(",\"user_id\":").append(jsonString(item.userId));
             }

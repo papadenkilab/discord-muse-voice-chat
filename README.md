@@ -44,11 +44,13 @@ Discordのボイスチャンネルで、AIアシスタントと音声で会話�
 | `custom_components/` | Home Assistant統合 `voice_bridge`（発話・返答・イベントの受け渡しAPI、HACS対応） | v0.1 |
 | `vm-worker/` | 頭脳側ワーカー（文字起こし・返答キュー・音声合成） | v0.1 |
 | `relay/` | Home Assistantなしで動く中継アプリ（Windows / Linux / Termux） | Python版 v0.1 |
-| `relay/android-app/` | Android単体で動く中継アプリ（リリースにAPKあり） | v0.1.1（実機で通し確認済み） |
+| `relay/android-app/` | Android単体で動く中継アプリ（リリースにAPKあり） | v0.1.2（v0.1.1は実機で通し確認済み、v0.1.2の発話圧縮は実機未確認） |
 
 耳と口は、HAアドオンか中継アプリのどちらか一方を使います。両方を同じBotで同時に動かさないでください。
 
-Android中継アプリはPixel 8a＋Tailscale経由で、VC参加・挨拶・復唱・Muse返答まで通しで確認済みです（2026-12-20）。Python版中継アプリの実Discord接続の通し確認は未検証です。詳細と未検証点は各READMEを参照してください。
+Android中継アプリはPixel 8a＋Tailscale経由で、VC参加・挨拶・復唱・Muse返答まで通しで確認済みです（2026-12-20、v0.1.1）。Python版中継アプリの実Discord接続の通し確認は未検証です。詳細と未検証点は各READMEを参照してください。
+
+発話音声はopus 24kbpsに圧縮して登録します（16kHzモノラルwavの約1/10。Tailscale等の細い経路でワーカーのダウンロードが速くなります）。Android版はMediaCodec、Python版中継とHAアドオンはffmpeg（あれば）で圧縮し、失敗時はwavへフォールバックします。ワーカーはopus/wav両対応で、旧wav送信もそのまま動きます。Python版中継・HAアドオンは設定 `utterance_format`（auto/opus/wav、既定auto）で切り替えられます。
 
 ## セットアップ概要
 

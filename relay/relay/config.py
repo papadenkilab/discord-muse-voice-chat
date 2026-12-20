@@ -129,6 +129,9 @@ class RelayConfig:
     # 無音確定秒数。0以下なら自動 (silero: 0.3 / energy: 0.45)
     vad_silence_seconds: float = 0.0
     barge_in_enabled: bool = True
+    # 発話の登録形式: auto/opus は ffmpeg があれば opus 24kbps に圧縮
+    # (無ければ wav)。wav は常に無圧縮。ワーカー側は両対応必須。
+    utterance_format: str = "auto"
     # 任意: TLS証明書・鍵 (PEM)。両方指定するとHTTPSで待ち受ける。
     # 相対パスは設定ファイルの場所基準で解決する。
     tls_cert_file: str = ""
@@ -309,6 +312,8 @@ class RelayConfig:
                 break
         if self.vad_engine not in ("silero", "energy"):
             problems.append("vad_engine は silero か energy です")
+        if self.utterance_format not in ("auto", "opus", "wav"):
+            problems.append("utterance_format は auto か opus か wav です")
         if not math.isfinite(self.vad_silence_seconds) or \
                 self.vad_silence_seconds > 5:
             problems.append("vad_silence_seconds は有限の5以下にしてください")
@@ -403,6 +408,9 @@ def load_config(path: str | Path | None = None) -> RelayConfig:
     cfg.data_dir = pick("RELAY_DATA_DIR", "data_dir", cfg.data_dir)
     cfg.vad_engine = pick(
         "VAD_ENGINE", "vad_engine", cfg.vad_engine
+    ).lower()
+    cfg.utterance_format = pick(
+        "UTTERANCE_FORMAT", "utterance_format", cfg.utterance_format
     ).lower()
     cfg.tls_cert_file = pick("RELAY_TLS_CERT_FILE", "tls_cert_file")
     cfg.tls_key_file = pick("RELAY_TLS_KEY_FILE", "tls_key_file")

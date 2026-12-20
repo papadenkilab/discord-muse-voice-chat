@@ -21,7 +21,9 @@ Discordボイスチャットの耳と口を担うアドオンです。既定の 
   即時に検知してVCで再生します（未対応統合では0.3秒間隔ポーリングに
   自動フォールバック）。返答が文単位で複数届いても順序どおり再生し、
   再生中に次の返答を先読みダウンロードします。
-  発話は16kHzモノラルwavに変換して送るため、送信サイズは48kHzステレオの
+  発話は16kHzモノラル化し、既定ではopus 24kbpsに圧縮して送ります
+  （設定 `utterance_format`: auto/opus/wav。ffmpeg失敗時はwav）。
+  送信サイズは48kHzステレオの
   1/6です（VM側SenseVoiceは16kHzモノラル前提のため精度影響なし）。
   Discordテキストチャンネルへの投稿は一切しません。
   宅内STT（SenseVoice/whisper）もTTS（irodori/edge）も読み込まないため、

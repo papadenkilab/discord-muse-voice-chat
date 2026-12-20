@@ -22,12 +22,13 @@ class LocalBridge:
         pass
 
     async def post_utterance(self, name: str, seconds: float,
-                             wav_bytes: bytes,
+                             audio_bytes: bytes,
                              client_id: str | None = None,
-                             user_id=None):
+                             user_id=None, filename: str | None = None):
         item = await asyncio.to_thread(
             lambda: self.store.add_utterance(
-                wav_bytes, name, seconds, client_id, user_id=user_id))
+                audio_bytes, name, seconds, client_id, user_id=user_id,
+                filename=filename))
         return item["id"]
 
     async def post_event(self, event_type: str,

@@ -998,12 +998,16 @@ class VoiceBridgeStore:
         client_id: str | None = None,
         user_id: object = None,
         idempotency_key: str | None = None,
+        filename: str | None = None,
     ) -> dict:
         key = resolve_idempotency_key(client_id, idempotency_key)
         existing = self._existing_for_key("utterances", key)
         if existing is not None:
             return existing
-        validate_wav(data, self.max_file_bytes)
+        # 発話はwavに加えてOgg Opus (圧縮送信) も受け付ける。
+        ext, content_type = detect_reply_format(
+            data, filename, self.max_file_bytes
+        )
         meta: dict = {
             "name": str(name)[:200],
             "user_id": sanitize_user_id(user_id),
@@ -1011,7 +1015,7 @@ class VoiceBridgeStore:
             **self._key_meta(key),
         }
         return self._add_file(
-            "utterances", data, meta, "wav", REPLY_FORMATS["wav"]
+            "utterances", data, meta, ext, content_type
         )
 
     def add_reply(
@@ -1168,6 +1172,8 @@ class VoiceBridgeStore:
             out["name"] = str(item.get("name", ""))[:200]
             out["user_id"] = sanitize_user_id(item.get("user_id"))
             out["seconds"] = sanitize_seconds(item.get("seconds", 0))
+            out["filename"] = item.get("filename") or f"{item['id']}.wav"
+            out["content_type"] = item.get("content_type") or "audio/wav"
         elif kind == "replies":
             out["text"] = str(item.get("text", ""))[:2000]
             out["in_reply_to"] = item.get("in_reply_to")

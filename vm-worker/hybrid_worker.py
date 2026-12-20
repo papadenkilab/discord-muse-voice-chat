@@ -1761,10 +1761,7 @@ def convert_to_opus(audio_path: Path,
     os.close(fd)
     opus_path = Path(name)
     try:
-        # ffmpeg へ秘密を含む親環境を継承させない (最小環境のみ)
-        ffmpeg_env = {k: os.environ[k] for k in (
-            "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
-            "SSL_CERT_FILE", "SSL_CERT_DIR") if k in os.environ}
+        ffmpeg_env = _ffmpeg_env()
         result = subprocess.run(
             [ffmpeg, "-nostdin", "-v", "error", "-y",
              "-i", str(audio_path),
@@ -1784,6 +1781,85 @@ def convert_to_opus(audio_path: Path,
         opus_path.unlink(missing_ok=True)
         return None
     return opus_path
+
+
+def _ffmpeg_env() -> dict:
+    """ffmpegへ秘密を含む親環境を継承させない (最小環境のみ)。"""
+    return {k: os.environ[k] for k in (
+        "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+        "SSL_CERT_FILE", "SSL_CERT_DIR") if k in os.environ}
+
+
+def detect_utterance_format(data: bytes) -> str:
+    """発話音声の形式をマジックバイトで判定する ("wav"/"opus"/"unknown")。
+
+    APIのcontent-typeやファイル名は送信側実装で揺れるため、中身で
+    判定する。opusはOggコンテナ + OpusHead (Ogg Vorbis等は除く)。
+    """
+    if len(data) >= 12 and data[0:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "wav"
+    if data[0:4] == b"OggS" and b"OpusHead" in data[:128]:
+        return "opus"
+    return "unknown"
+
+
+# opus発話のデコード出力上限: 16kHzモノラル16bitで
+# MAX_UTTERANCE_SECONDS 分 + wavヘッダー。これを超える細工opusは
+# 切り捨てではなく失敗として扱う (下流の長さ検証でも弾かれる)。
+MAX_DECODED_UTTERANCE_BYTES = int(MAX_UTTERANCE_SECONDS) * 16000 * 2 + 4096
+
+
+def decode_opus_utterance(data: bytes,
+                          ffmpeg_bin: str | None = None) -> bytes | None:
+    """opus (Ogg) 発話を16kHzモノラルwavバイト列へデコードする。
+
+    送信側がopus 24kbps程度に圧縮した発話用。ffmpegが無い/失敗/
+    出力が上限超えのときはNoneを返し、呼び出し側がその発話だけを
+    捨てる (常駐は止めない)。入力サイズは呼び出し側で
+    MAX_HTTP_RESPONSE_BYTES 以下に制限済みの前提だが、ここでも確認する。
+    """
+    if len(data) > MAX_HTTP_RESPONSE_BYTES:
+        log(f"opus発話が上限を超えています ({len(data)} bytes)")
+        return None
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not ffmpeg:
+        log("ffmpegが見つからないためopus発話をデコードできません")
+        return None
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error",
+             "-i", "pipe:0",
+             "-t", str(int(MAX_UTTERANCE_SECONDS) + 1),
+             "-ac", "1", "-ar", "16000",
+             # pipe出力wavはヘッダーのサイズが仮値になるため生PCMで受け、
+             # wavヘッダーはこちらで付ける
+             "-f", "s16le", "pipe:1"],
+            input=data, capture_output=True, timeout=15,
+            env=_ffmpeg_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"opus発話のデコードに失敗しました: {e!r}")
+        return None
+    if result.returncode != 0 or not result.stdout:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        log("opus発話のデコードに失敗しました: "
+            f"{detail[:200] or '出力が空です'}")
+        return None
+    if len(result.stdout) > MAX_DECODED_UTTERANCE_BYTES:
+        log(f"opus発話のデコード結果が上限を超えています "
+            f"({len(result.stdout)} bytes)")
+        return None
+    pcm = result.stdout[:len(result.stdout) - (len(result.stdout) % 2)]
+    if not pcm:
+        log("opus発話のデコード結果が空です")
+        return None
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm)
+    return buf.getvalue()
 
 
 def make_idempotency_key(in_reply_to, purpose: str = "reply",
@@ -2114,7 +2190,7 @@ class _VoiceBridgeBase:
             "/api/voice_bridge/utterance/"
             f"{urllib.parse.quote(str(utterance_id), safe='')}")
         if status != 200:
-            raise RuntimeError(f"発話wav取得失敗 (status={status})")
+            raise RuntimeError(f"発話音声取得失敗 (status={status})")
         return body
 
     def post_reply(self, wav_path: Path, text: str, in_reply_to,
@@ -3039,8 +3115,30 @@ class HybridWorker:
         detected_at = time.monotonic()
         activation = self.activate() if not self.active else None
         t0 = time.monotonic()
-        wav_data = self.client.download_utterance(item["id"])
+        audio_data = self.client.download_utterance(item["id"])
         download_sec = time.monotonic() - t0
+        audio_format = detect_utterance_format(audio_data)
+        if audio_format == "opus":
+            decoded = decode_opus_utterance(audio_data)
+            if decoded is None:
+                # デコードできない発話は再試行しても直らないため捨てる
+                log(f"発話 id={uid}: opusをデコードできないため"
+                    "この発話を処理しません "
+                    f"(受信 {len(audio_data) / 1024:.1f}KB)")
+                self.processed_utterances.add(uid)
+                return True
+            log(f"発話 id={uid}: opus受信 "
+                f"{len(audio_data) / 1024:.1f}KB "
+                f"(ダウンロード {download_sec:.1f}秒)")
+            wav_data = decoded
+        elif audio_format == "wav":
+            wav_data = audio_data
+        else:
+            log(f"発話 id={uid}: 未対応の音声形式のため"
+                "この発話を処理しません "
+                f"(受信 {len(audio_data) / 1024:.1f}KB)")
+            self.processed_utterances.add(uid)
+            return True
         t0 = time.monotonic()
         pcm, rate, channels = wav_bytes_to_pcm(wav_data)
         direct = getattr(self.stt_engine, "transcribe_16k_mono", None)
@@ -3074,7 +3172,7 @@ class HybridWorker:
         stt_sec = time.monotonic() - t0
         if not text:
             log(f"発話 id={uid}: 空の文字起こしのため返答しません "
-                f"(受信 {len(wav_data) / 1024:.1f}KB、"
+                f"(受信 {len(audio_data) / 1024:.1f}KB、"
                 f"ダウンロード {download_sec:.1f}秒、"
                 f"文字起こし {stt_sec:.1f}秒)")
             self.processed_utterances.add(uid)
@@ -4016,6 +4114,28 @@ def self_test() -> int:
         assert should_convert_to_opus(real_wav, "wav") is False
         assert should_convert_to_opus(small_wav, "opus") is True
         assert should_convert_to_opus(opus_path, "opus") is False
+
+        # 発話形式判定: wav / Ogg Opus / それ以外
+        assert detect_utterance_format(real_wav.read_bytes()) == "wav"
+        assert detect_utterance_format(b"OggS" + b"\x00" * 23
+                                       + b"OpusHead" + b"\x00" * 10) == "opus"
+        assert detect_utterance_format(b"OggS" + b"\x00" * 40) == "unknown"
+        assert detect_utterance_format(b"not audio") == "unknown"
+        assert detect_utterance_format(b"") == "unknown"
+        # opus発話デコード: 変換したopusが16kHzモノラルwavへ戻る
+        if shutil.which("ffmpeg"):
+            opus16 = convert_to_opus(real_wav)
+            assert opus16 is not None
+            decoded = decode_opus_utterance(opus16.read_bytes())
+            assert decoded is not None
+            _pcm, _rate, _ch = wav_bytes_to_pcm(decoded)
+            assert _rate == 16000 and _ch == 1
+            opus16.unlink()
+        # 壊れたopus・ffmpeg無しはNone (発話を捨てる経路)
+        assert decode_opus_utterance(b"OggS" + b"\x00" * 23
+                                     + b"OpusHead" + b"\xff" * 64) is None
+        assert decode_opus_utterance(b"OggSfake",
+                                     ffmpeg_bin="/nonexistent") is None
 
     # HA APIモックで一連の流れ (発話→返答、joined→挨拶、空→無返答、重複防止)
     class FakeClient:

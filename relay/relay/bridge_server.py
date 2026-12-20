@@ -4,7 +4,7 @@ HA統合 voice_bridge と同じ経路・形式を提供するので、VMワー�
 接続先URLと Bearer トークンを切り替えるだけで中継へ接続できる:
 
   GET  /api/voice_bridge/health
-  POST /api/voice_bridge/utterance   multipart file=wav,name,seconds,user_id?
+  POST /api/voice_bridge/utterance   multipart file=wav/opus,name,seconds,user_id?
   GET  /api/voice_bridge/utterances?after=<id>&wait=<秒>
   GET  /api/voice_bridge/utterance/<id>
   POST /api/voice_bridge/reply       multipart file=wav|opus,text,in_reply_to?,
@@ -769,7 +769,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             if path == "/voice_bridge/utterance":
-                fields, data, _filename = parse_multipart(
+                fields, data, filename = parse_multipart(
                     body, self.headers.get("Content-Type", ""))
                 item = self.store.add_utterance(
                     data, fields.get("name", ""),
@@ -777,10 +777,13 @@ class _Handler(BaseHTTPRequestHandler):
                     _dedup_key(fields.get("idempotency_key"),
                                self.headers.get("Idempotency-Key"),
                                fields.get("client_id")),
-                    user_id=fields.get("user_id") or None)
+                    user_id=fields.get("user_id") or None,
+                    filename=filename)
                 self._json(200, {"id": item["id"],
                                  "created_at": item["created_at"],
-                                 "user_id": item.get("user_id")})
+                                 "user_id": item.get("user_id"),
+                                 "filename": item.get("filename"),
+                                 "content_type": item.get("content_type")})
             elif path == "/voice_bridge/reply":
                 fields, data, filename = parse_multipart(
                     body, self.headers.get("Content-Type", ""))

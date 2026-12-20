@@ -58,6 +58,7 @@ from relay.voice_bot import (  # noqa: E402
     _ffmpeg_env,
     _remember,
     display_name_of,
+    encode_utterance_opus,
 )
 
 WORKER_DIR = ROOT.parent / "vm-worker"
@@ -227,6 +228,41 @@ class StorageTest(unittest.TestCase):
                 (self.base / "index.json", 0o600),
                 (self.base / "utterances" / f"{item['id']}.wav", 0o600)):
             self.assertEqual(path.stat().st_mode & 0o777, mode, str(path))
+
+    def test_opus_utterance_round_trip(self):
+        store = VoiceBridgeStore(self.base)
+        opus = make_ogg_opus([b"\xfc\x00\x00"])
+        item = store.add_utterance(opus, "tester", 0.1,
+                                   filename="utterance.opus")
+        self.assertEqual(item["filename"], f"{item['id']}.opus")
+        self.assertEqual(item["content_type"], "audio/opus")
+        items, _ = store.list_after("utterances", "0")
+        self.assertEqual(items[0]["filename"], f"{item['id']}.opus")
+        self.assertEqual(items[0]["content_type"], "audio/opus")
+        data, filename, content_type = store.read_file_bytes(
+            "utterances", item["id"])
+        self.assertEqual(data, opus)
+        self.assertEqual(filename, f"{item['id']}.opus")
+        self.assertEqual(content_type, "audio/opus")
+        # wav発話も従来どおり
+        wav_item = store.add_utterance(make_wav(0.1), "tester", 0.1)
+        self.assertEqual(wav_item["content_type"], "audio/wav")
+        # 不正形式は拒否
+        with self.assertRaises(StorageError):
+            store.add_utterance(b"not audio", "tester", 0.1)
+
+    def test_encode_utterance_opus_fallback(self):
+        wav = make_wav(1.0)
+        # ffmpegが無ければNone (wavフォールバック)
+        self.assertIsNone(encode_utterance_opus(wav, ffmpeg_bin="/nonexistent"))
+        self.assertIsNone(encode_utterance_opus(b"not wav"))
+        import shutil
+        if shutil.which("ffmpeg"):
+            opus = encode_utterance_opus(wav)
+            self.assertIsNotNone(opus)
+            self.assertEqual(opus[:4], b"OggS")
+            self.assertIn(b"OpusHead", opus[:128])
+            self.assertLess(len(opus), len(wav) // 4)
 
     def test_read_does_not_rewrite_index(self):
         store = VoiceBridgeStore(self.base)

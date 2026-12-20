@@ -11,3 +11,6 @@ configuration:
   mode:
     name: 動作モード
     description: hybrid（VMワーカー連携）/ conversation（宅内完結）/ spike（検証用）。
+  utterance_format:
+    name: 発話の送信形式
+    description: hybrid時の発話音声の形式。auto/opusはffmpegでopus 24kbpsに圧縮（無ければwav）、wavは無圧縮。ワーカー側は両対応が必要です。
