@@ -43,13 +43,14 @@ VMからはDiscord VCへUDP音声送信できないため、耳と口は宅内HA
   (環境変数 RELAY_BRIDGE_TOKEN 推奨) で直接接続する。
   HA定型即答 (センサー読み取り) は relay では無効になる。
 
-任意でWebSocket経路 (ws_bridge.py、既定無効) も併用できる:
-ws_enabled=true + ws_token 設定時に ws_host:ws_port (既定
-127.0.0.1:8766) で待ち受け、joined/left/heard・文字起こし
-partial/final・発話音声チャンクをpush受信し、返答文・相槌を
-reply_sentence / filler フレームでpush送信する (失敗時は従来の
-HTTP投稿へフォールバック)。平文ws://のため私的経路 (loopback /
-LAN / Tailscale) 前提の試作。
+任意でWebSocket経路 (ws_client.py、既定無効) も併用できる:
+ws_enabled=true で HA統合の wss://<ha>/api/voice_bridge/ws へ
+ワーカーから接続する (向きはhttpsと同じ。TLSはHAの証明書、
+認証はHA長期アクセストークン)。発話/イベントの新着と
+transcript_partial をpush受信し、返答文・相槌を reply_sentence /
+filler フレームで送る (統合が保存し、アドオンのロングポーリングが
+即起きる)。切断時は従来のhttpsポーリング/投稿へフォールバック。
+ws_url 未指定時は ha_base_url から導出する。
 
 トークンはログに出さない。リダイレクトは追わない。
 Discord Botトークンは不要。Python 3.10〜3.12 前提 (audioop使用。
@@ -90,7 +91,7 @@ from types import SimpleNamespace
 
 import stt
 import tts
-import ws_bridge
+import ws_client
 
 # Muse固有の dynamic_credentials は任意依存。無くても HAトークン方式と
 # relayモードで単体動作する。ある場合だけ surrogate 認証に使える。
@@ -428,15 +429,12 @@ class Config:
             or _read_token_file(
                 pick("RELAY_TOKEN_FILE", "relay_token_file"),
                 "relay_token_file"))
-        # WebSocket経路 (ws_bridge.py、試作)。既定無効。有効化時は
-        # ws_token (env WS_TOKEN 推奨、または ws_token / ws_token_file)
-        # が必須で、無い場合はWSサーバーを起動しない (HTTP経路は継続)。
-        # 平文ws://のため既定はloopbackのみ
+        # WebSocket経路 (ws_client.py、試作)。既定無効。ワーカーから
+        # HA統合 wss://<ha>/api/voice_bridge/ws へ接続する。認証は
+        # HA長期アクセストークン (ws_token で上書き可)。ws_url 未指定
+        # 時は ha_base_url から導出する
         self.ws_enabled = pick_bool("WS_ENABLED", "ws_enabled", False)
-        self.ws_host = pick("WS_HOST", "ws_host", "127.0.0.1")[:255]
-        self.ws_port = _clamped_int(
-            pick("WS_PORT", "ws_port", "8766"),
-            8766, 1, 65535, "ws_port")
+        self.ws_url = pick("WS_URL", "ws_url", "")[:500]
         self.ws_token = (
             os.environ.get("WS_TOKEN", "").strip()
             or str(f.get("ws_token") or "").strip()
@@ -2764,23 +2762,15 @@ class HybridWorker:
         # updated_at だけが進んでも、退出からの経過はここで測れる
         self._state_active: bool | None = None
         self._active_changed_at: str | None = None
-        # WebSocket経路 (ws_bridge.py、試作)。受信フレームはWSスレッド
-        # からキューへ入れるだけにし、処理は poll_once (メインループ)
-        # で行う。返答文の合成IDはHTTP側のID空間と衝突しないよう
-        # 1_000_000_000 から採番する
-        self._ws_server = None
+        # WebSocket経路 (ws_client.py、試作)。受信フレームはWSスレッド
+        # からキューへ入れるだけにし、処理は poll_once で行う。
+        # アイテムIDは統合ストアの実IDなのでhttpsポーリングとの
+        # 重複は処理済み集合で吸収される
+        self._ws_client = None
         self._ws_inbound: queue.Queue = queue.Queue(maxsize=1000)
-        # 処理済みフレームID (冪等性)。順序付きで上限を付け、古い
-        # ものから捨てる。重複は再処理せずackだけ返す (ackは
-        # ws_bridge 側が受信時に送る)
         self._ws_seen_ids: dict[str, None] = {}
         self._ws_seen_lock = threading.Lock()
-        # transcript_partial の蓄積 {utterance_client_id: {...}}。
-        # 返答はせず、final受信時に件数だけログする
         self._ws_partials: dict[str, dict] = {}
-        # 発話音声チャンク {utterance_client_id: {seq: bytes, ...}}
-        self._ws_audio_chunks: dict[str, dict] = {}
-        self._ws_reply_counter = 1_000_000_000
 
     # -- 常駐コスト削減: 状態ファイルとエンジンの遅延ロード/解放 --
     def write_state(self) -> None:
@@ -2822,53 +2812,55 @@ class HybridWorker:
         if self.active:
             return self.cfg.poll_interval
         interval = getattr(self.cfg, "idle_poll_interval", 5.0)
-        if self._ws_server is not None:
+        if self._ws_client is not None:
             # WS受信キューを早く捌くためアイドル時も短く回す
             # (joined via WS で即アクティブ化できるように)
             interval = min(interval, 0.5)
         return interval
 
-    # -- WebSocket経路 (ws_bridge.py、試作) --
-    def _start_ws_server(self) -> bool:
-        """ws_enabled 時にWSサーバーを起動する。失敗してもHTTP経路は続ける。"""
+    # -- WebSocket経路 (ws_client.py、試作) --
+    def _start_ws_client(self) -> bool:
+        """ws_enabled 時に統合へWS接続する。失敗してもhttps経路は続ける。"""
         if not getattr(self.cfg, "ws_enabled", False):
             return False
-        if self._ws_server is not None:
+        if self._ws_client is not None:
             return True
-        token = str(getattr(self.cfg, "ws_token", "") or "")
-        if not token:
-            log("エラー: ws_enabled=true ですが ws_token が未設定のため"
-                "WSサーバーを起動しません (env WS_TOKEN か config の"
-                " ws_token / ws_token_file を設定してください)")
+        if getattr(self.cfg, "bridge_mode", "ha") != "ha":
+            log("ws: bridge_mode=ha 以外ではWS経路を使いません")
             return False
-        host = str(getattr(self.cfg, "ws_host", "127.0.0.1") or "127.0.0.1")
-        raw_port = getattr(self.cfg, "ws_port", 8766)
-        port = int(raw_port) if raw_port is not None else 8766
+        url = str(getattr(self.cfg, "ws_url", "") or "").strip() \
+            or ws_client.derive_ws_url(
+                str(getattr(self.cfg, "ha_base_url", "") or ""))
+        token = str(getattr(self.cfg, "ws_token", "") or "") \
+            or str(getattr(self.cfg, "ha_token", "") or "")
+        if not url or not token:
+            log("エラー: ws_enabled=true ですが ws_url (または "
+                "ha_base_url) / HAトークンが未設定のためWS接続しません "
+                "(https経路は継続します)")
+            return False
         try:
-            server = ws_bridge.WsBridgeServer(
-                host, port, token, on_frame=self._on_ws_frame, log=log)
-            server.start()
-        except (OSError, ValueError) as e:
-            log(f"エラー: WSサーバーを起動できません ({host}:{port}): {e!r}")
+            client = ws_client.WsBridgeClient(
+                url, token, on_frame=self._on_ws_frame, log=log)
+        except ValueError as e:
+            log(f"エラー: WS設定が不正です: {e} (https経路は継続)")
             return False
-        self._ws_server = server
+        self._ws_client = client
+        client.start()
         return True
 
-    def _stop_ws_server(self) -> None:
-        server, self._ws_server = self._ws_server, None
-        if server is not None:
+    def _stop_ws_client(self) -> None:
+        client, self._ws_client = self._ws_client, None
+        if client is not None:
             try:
-                server.stop()
+                client.stop()
             except Exception as e:  # noqa: BLE001 - 終了処理で止めない
-                log(f"WSサーバー停止エラー: {e!r}")
+                log(f"WSクライアント停止エラー: {e!r}")
 
     def _on_ws_frame(self, frame: dict) -> None:
         """WSスレッドからの受信コールバック。キューへ入れるだけ。
 
-        フレームIDで冪等化する: 重複は再処理せず捨てる (ackは
-        ws_bridge 側が受信時に返すため、クライアントは再送を止められる)。
-        utterance_audio_chunk は id を持たないため、seq単位の重複は
-        組み立て時に上書きで吸収する。
+        アイテムIDで冪等化する: httpsポーリングと重なっても
+        処理済み集合で吸収される。
         """
         frame_id = frame.get("id")
         with self._ws_seen_lock:
@@ -2909,48 +2901,24 @@ class HybridWorker:
         return int(entry.get("count", 0)) if entry else 0
 
     def _handle_ws_frame(self, frame: dict) -> None:
-        """WSフレームを既存の event / utterance アイテムへ変換して処理する。
+        """統合からのpushフレームを既存アイテム処理へ渡す。
 
-        アイテムIDは HTTP側のID空間と衝突しないよう "ws-<client uuid>"
-        とする。返答の in_reply_to では送信時に接頭辞を外して
-        クライアントのIDへ戻す。
+        utterance_available / event_available の item は統合ストアの
+        実アイテム (音声発話はメタ情報のみで、音声は従来どおり
+        httpsで取得する)。transcript_partial は記録のみ。
         """
         frame_type = str(frame.get("type") or "")
-        client_id = str(frame.get("id") or "")
-        item_id = f"ws-{client_id}"
-        if frame_type in ("joined", "left", "heard"):
-            payload = dict(frame.get("payload") or {})
-            for key in ("names", "user_ids"):
-                if frame.get(key) is not None and key not in payload:
-                    payload[key] = frame[key]
-            if frame_type == "heard":
-                # 履歴の utterance_id は "ws-..." 形式で記録されるため、
-                # 聞かれた分の参照先も同じ形式へ揃える
-                heard_ref = payload.get("in_reply_to",
-                                        frame.get("in_reply_to"))
-                if heard_ref is not None:
-                    ref = str(heard_ref)
-                    payload["in_reply_to"] = (
-                        ref if ref.startswith("ws-") else f"ws-{ref}")
-                if frame.get("heard_text") is not None \
-                        and "heard_text" not in payload:
-                    payload["heard_text"] = frame["heard_text"]
-            names = payload.get("names") or []
-            item = {
-                "id": item_id,
-                "type": frame_type,
-                "payload": payload,
-                "name": str(names[0]) if names else "",
-                "names": names,
-                "user_ids": payload.get("user_ids") or [],
-                "session_id": frame.get("session_id"),
-                "generation": frame.get("generation"),
-            }
-            log(f"ws: {frame_type} 受信 id={item_id}")
-            self._handle_item("event", item)
+        if frame_type in ("utterance_available", "event_available"):
+            item = frame.get("item")
+            if not isinstance(item, dict) or item.get("id") is None:
+                log(f"ws: {frame_type} の item が不正なため捨てます")
+                return
+            kind = ("utterance" if frame_type == "utterance_available"
+                    else "event")
+            log(f"ws: {frame_type} 受信 id={item.get('id')}")
+            self._handle_item(kind, item)
             return
         if frame_type == "transcript_partial":
-            # 途中経過は返答せず蓄積のみ。本文はログに出さず文字数だけ
             utterance_id = str(frame.get("utterance_client_id") or "")
             entry = self._ws_partials.get(utterance_id)
             if entry is None:
@@ -2964,84 +2932,17 @@ class HybridWorker:
             log(f"ws: transcript_partial {len(entry['text'])}文字 "
                 f"({entry['count']}件目、返答しません)")
             return
-        if frame_type == "transcript_final":
-            partial_count = self._ws_partial_count(
-                frame.get("utterance_client_id"))
-            log(f"ws: transcript_final 受信 id={item_id} "
-                f"(partial {partial_count}件の後)")
-            item = {
-                "id": item_id,
-                "delivery": "text",
-                "text": str(frame.get("text") or ""),
-                "name": str(frame.get("name") or ""),
-                "user_id": frame.get("user_id"),
-                "seconds": frame.get("seconds") or 0.0,
-                "stt_engine": str(frame.get("stt_engine") or "ws"),
-                "utterance_client_id": frame.get("utterance_client_id"),
-                "session_id": frame.get("session_id"),
-                "generation": frame.get("generation"),
-            }
-            self._handle_item("utterance", item)
+        if frame_type == "hello_ok":
+            log(f"ws: hello_ok (latest={frame.get('latest')})")
             return
-        if frame_type == "utterance_audio_chunk":
-            utterance_id = str(frame.get("utterance_client_id") or "")
-            try:
-                data = base64.b64decode(
-                    str(frame.get("data_b64") or ""), validate=True)
-            except (ValueError, TypeError):
-                log("ws: utterance_audio_chunk の data_b64 を"
-                    "デコードできないため捨てます")
-                return
-            entry = self._ws_audio_chunks.get(utterance_id)
-            if entry is None:
-                if len(self._ws_audio_chunks) >= 20:
-                    self._ws_audio_chunks.pop(
-                        next(iter(self._ws_audio_chunks)))
-                entry = {"chunks": {}, "total": 0,
-                         "format": str(frame.get("format") or "")}
-                self._ws_audio_chunks[utterance_id] = entry
-            seq = int(frame.get("seq") or 0)
-            previous = entry["chunks"].get(seq)
-            total = entry["total"] - (len(previous) if previous else 0) \
-                + len(data)
-            if total > 16 * 1024 * 1024:
-                log("ws: 発話音声が上限16MBを超えるためチャンクを捨てます")
-                return
-            entry["chunks"][seq] = data
-            entry["total"] = total
-            if frame.get("format"):
-                entry["format"] = str(frame["format"])
+        if frame_type == "ack":
+            log(f"ws: ack ack_id={frame.get('ack_id')} "
+                f"stored_id={frame.get('stored_id')}")
             return
-        if frame_type == "utterance_audio_final":
-            utterance_id = str(frame.get("utterance_client_id") or "")
-            entry = self._ws_audio_chunks.pop(utterance_id, None)
-            chunks = entry["chunks"] if entry else {}
-            expected = frame.get("chunks")
-            if isinstance(expected, int) and expected > 0:
-                missing = [seq for seq in range(expected)
-                           if seq not in chunks]
-                if missing:
-                    log(f"ws: 発話音声チャンク欠落 {len(missing)}件"
-                        f" (期待{expected}件)。届いた分で処理します")
-            audio = b"".join(chunks[seq] for seq in sorted(chunks))
-            partial_count = self._ws_partial_count(utterance_id)
-            log(f"ws: utterance_audio_final 受信 id={item_id} "
-                f"({len(chunks)}チャンク、{len(audio) / 1024:.1f}KB、"
-                f"partial {partial_count}件の後)")
-            item = {
-                "id": item_id,
-                "name": str(frame.get("name") or ""),
-                "user_id": frame.get("user_id"),
-                "seconds": frame.get("seconds") or 0.0,
-                "format": str(frame.get("format")
-                              or (entry or {}).get("format") or ""),
-                "utterance_client_id": frame.get("utterance_client_id"),
-                "session_id": frame.get("session_id"),
-                "generation": frame.get("generation"),
-                # handle_utterance がダウンロードの代わりに使う
-                "_ws_audio": audio,
-            }
-            self._handle_item("utterance", item)
+        if frame_type == "error":
+            log(f"ws: 統合からエラー: {frame.get('error')}")
+            return
+        if frame_type in ("ping", "pong"):
             return
         log(f"ws: 未対応フレーム type={frame_type} を捨てます")
 
@@ -3602,42 +3503,38 @@ class HybridWorker:
                             key_purpose: str, key_index: int) -> bool:
         """文をtext配送で投稿する。失敗時はFalse (呼び出し側で音声へ)。
 
-        WSクライアント接続中はまず reply_sentence / filler フレームで
-        pushし、失敗したら従来のHTTP投稿へフォールバックする。
+        WS接続中はまず reply_sentence / filler フレームで統合へ送り
+        (統合が保存してアドオンのロングポーリングを起こす)、
+        失敗したら従来のhttps投稿へフォールバックする。冪等キーは
+        https投稿と同じ値を使うため、両経路で重複登録されない。
         """
-        server = self._ws_server
-        if server is not None and server.connected:
+        client = self._ws_client
+        if client is not None and client.connected:
             started = time.monotonic()
-            self._ws_reply_counter += 1
-            reply_id = self._ws_reply_counter
-            # WS経由の発話ID "ws-<client uuid>" はクライアント側の
-            # IDへ戻して in_reply_to に入れる
-            ref = in_reply_to
-            if isinstance(ref, str) and ref.startswith("ws-"):
-                ref = ref[3:]
+            key = make_idempotency_key(
+                in_reply_to, key_purpose, key_index, sentence)
             frame = {
                 "v": 1,
                 "type": "filler" if key_purpose == "filler"
                         else "reply_sentence",
-                "id": reply_id,
-                "in_reply_to": ref,
+                "id": key,
+                "in_reply_to": in_reply_to,
                 "text": sentence,
                 "delivery": "text",
-                "sent_at": datetime.datetime.now(
-                    datetime.timezone.utc).isoformat(),
+                "idempotency_key": key,
             }
             try:
-                sent = server.send(frame)
-            except Exception as e:  # noqa: BLE001 - HTTPへフォールバック
+                sent = client.send(frame)
+            except Exception as e:  # noqa: BLE001 - httpsへフォールバック
                 log(f"ws: 返答送信エラー: {e!r}")
                 sent = False
             elapsed = time.monotonic() - started
             if sent:
-                log(f"投稿 via ws: {frame['type']} id={reply_id} "
+                log(f"投稿 via ws: {frame['type']} "
                     f"{len(sentence)}文字 送信{elapsed:.3f}秒")
                 content_log(f"投稿 via ws: 「{sentence}」")
                 return True
-            log(f"ws: 返答送信に失敗したためHTTP投稿へ"
+            log(f"ws: 返答送信に失敗したためhttps投稿へ"
                 f"フォールバックします (送信{elapsed:.3f}秒)")
         post_text = getattr(self.client, "post_reply_text", None)
         if not callable(post_text):
@@ -3821,15 +3718,7 @@ class HybridWorker:
                 content_log(f"文字起こし補正: 「{text_raw}」→「{text}」")
         else:
             t0 = time.monotonic()
-            ws_audio = item.get("_ws_audio")
-            if isinstance(ws_audio, (bytes, bytearray)) and ws_audio:
-                # WS経由で受信済みの発話音声。ダウンロードはしない
-                audio_data = bytes(ws_audio)
-                log(f"発話 id={uid}: ws音声受信 "
-                    f"{len(audio_data) / 1024:.1f}KB "
-                    "(ダウンロードなし)")
-            else:
-                audio_data = self.client.download_utterance(item["id"])
+            audio_data = self.client.download_utterance(item["id"])
             download_sec = time.monotonic() - t0
             audio_format = detect_utterance_format(audio_data)
             if audio_format == "opus":
@@ -4381,7 +4270,7 @@ class HybridWorker:
         self._expire_held_engines()
         # WS受信キューを捌く (アイドル時もここで処理するため、
         # joined via WS でアクティブ化できる)
-        if self._ws_server is not None or not self._ws_inbound.empty():
+        if self._ws_client is not None or not self._ws_inbound.empty():
             self._drain_ws_inbound()
         # 遅延返答ファイル等の蓄積防止 (10分間隔で古いものだけ掃除)
         last_cleanup = getattr(self, "_last_queue_cleanup", 0.0)
@@ -4402,7 +4291,7 @@ class HybridWorker:
                 last_event, last_utterance, wait=None)
         if self.active:
             wait = self._active_utterance_wait()
-            if self._ws_server is not None:
+            if self._ws_client is not None:
                 # WS受信 (partial/final等) を長く待たせない
                 wait = min(wait, 1.0)
             retry_wait = self._next_retry_wait()
@@ -4422,7 +4311,7 @@ class HybridWorker:
                                     math.ceil(remaining)))
         else:
             event_wait = LONG_POLL_WAIT_SECONDS
-        if event_wait is not None and self._ws_server is not None:
+        if event_wait is not None and self._ws_client is not None:
             # WS受信 (joined等) をロングポーリングで待たせない
             event_wait = min(event_wait, 1)
         if event_wait is not None:
@@ -4432,7 +4321,7 @@ class HybridWorker:
         last_event, last_utterance = self._poll_events(
             last_event, last_utterance, wait=event_wait)
         # HTTP待ちの間に届いたWSフレームも同じpollで処理する
-        if self._ws_server is not None or not self._ws_inbound.empty():
+        if self._ws_client is not None or not self._ws_inbound.empty():
             self._drain_ws_inbound()
         self.processed_utterances = self._trim(self.processed_utterances)
         self.processed_events = self._trim(self.processed_events)
@@ -4488,7 +4377,7 @@ class HybridWorker:
             f"ロングポーリング(wait={LONG_POLL_WAIT_SECONDS})で確認します")
         # WS経路 (任意・既定無効)。HTTP接続待ちの間も受け付け、
         # 受信フレームはキューに溜めて poll_once で処理する
-        self._start_ws_server()
+        self._start_ws_client()
         # 受け渡し先 (HA統合 / 中継アプリ) が応答するまで静かに待つ
         # (先に起動しておける)。最大2時間待って駄目なら終了する。
         bridge_label = (
@@ -4506,7 +4395,7 @@ class HybridWorker:
                     break
             else:
                 log("voice_bridgeが確認できないため終了します")
-                self._stop_ws_server()
+                self._stop_ws_client()
                 return 2
             log("voice_bridge接続を確認しました")
         # 起動時点の最新IDから開始し、古い発話には反応しない。
@@ -4546,7 +4435,7 @@ class HybridWorker:
                 elapsed = time.monotonic() - started
                 time.sleep(max(0.05, self.current_poll_interval() - elapsed))
         finally:
-            self._stop_ws_server()
+            self._stop_ws_client()
 
 
 def self_test() -> int:

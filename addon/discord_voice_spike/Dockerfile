@@ -36,7 +36,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
  && apt-get purge -y git \
  && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/*
-COPY spike.py voice_bot.py duplex.py reflex.py ws_proto.py ws_client.py loglevel.py vad.py silero_vad.py silero_vad.onnx dave_patch.py stt.py tts.py cleanup.py voice_bridge.py test_tone.wav run_addon.py run.sh ./
+COPY spike.py voice_bot.py duplex.py reflex.py loglevel.py vad.py silero_vad.py silero_vad.onnx dave_patch.py stt.py tts.py cleanup.py voice_bridge.py test_tone.wav run_addon.py run.sh ./
 
 # chibi-tts: chibi-runtime 0.2.0 (Apache-2.0、npm固定) と公式モデル
 # (Hugging Face、リビジョン固定・SHA256検証)。合計約10MB。

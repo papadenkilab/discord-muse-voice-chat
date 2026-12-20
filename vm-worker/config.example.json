@@ -10,8 +10,6 @@
   "relay_token": "",
   "relay_token_file": "",
   "ws_enabled": false,
-  "ws_host": "127.0.0.1",
-  "ws_port": 8766,
   "ws_token": "",
   "ws_token_file": "",
   "allowed_speakers": [],
@@ -66,5 +64,6 @@
   },
   "greeting_names": [],
   "battery_capacity_kwh": 0,
-  "battery_floor_percent": 15
+  "battery_floor_percent": 15,
+  "ws_url": ""
 }

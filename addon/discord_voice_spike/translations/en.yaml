@@ -59,12 +59,6 @@ configuration:
   filler_delay_seconds:
     name: Filler delay
     description: Seconds after utterance post before filler plays if no reply started (default 2.5).
-  ws_enabled:
-    name: WebSocket direct link (prototype)
-    description: Connect directly to the VM worker over WebSocket for transcripts, partial transcripts, reply sentences and fillers (default off). Falls back to the HTTP voice_bridge when disconnected or on send failure. Requires a worker with the WS endpoint.
-  ws_url:
-    name: WebSocket URL
-    description: Worker WebSocket endpoint (ws:// or wss://). Used only when ws_enabled is on.
-  ws_token:
-    name: WebSocket token
-    description: Shared token for the worker WebSocket hello authentication. Keep it on this device only.
+  partial_enabled:
+    name: Partial transcript (prototype)
+    description: Send in-progress transcripts to the integration for push to the worker (default OFF, record only).

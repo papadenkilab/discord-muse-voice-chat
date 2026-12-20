@@ -41,9 +41,7 @@ options:
   echo_grace_seconds: 0.3
   filler_enabled: false
   filler_delay_seconds: 2.5
-  ws_enabled: false
-  ws_url: ""
-  ws_token: ""
+  partial_enabled: false
   vad_engine: silero
   utterance_format: auto
   vad_silence_seconds: 0
@@ -78,9 +76,7 @@ schema:
   echo_grace_seconds: float(0,2)
   filler_enabled: bool
   filler_delay_seconds: float(0,10)
-  ws_enabled: bool
-  ws_url: str?
-  ws_token: password
+  partial_enabled: bool
   vad_engine: list(silero|energy)
   utterance_format: list(auto|opus|wav)
   vad_silence_seconds: float(0,1)

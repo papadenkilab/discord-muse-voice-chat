@@ -43,8 +43,6 @@ from pathlib import Path
 import dave_patch
 import loglevel
 import reflex
-import ws_proto
-from ws_client import WsClient
 import stt
 from loglevel import emit
 import tts
@@ -592,12 +590,10 @@ class Config:
         # 相槌フィラー事前合成キャッシュ (既定OFF、opt-in)
         self.filler_enabled = env_flag("FILLER_ENABLED")
         self.filler_delay_seconds = max(0.0, _env_float("FILLER_DELAY_SECONDS", 2.5))
-        # VMワーカーへのWebSocket直結 (試作、既定OFF)。
-        # ONでも未接続・送信失敗時は従来HTTP (voice_bridge) へ倒す。
-        # トークン・URLはログに出さない
-        self.ws_enabled = env_flag("WS_ENABLED")
-        self.ws_url = os.environ.get("WS_URL", "").strip()
-        self.ws_token = os.environ.get("WS_TOKEN", "").strip()
+        # 部分文字起こし (試作、既定OFF): 宅内STT時に途中経過を
+        # transcript_partial イベントとして統合へ送り、統合が
+        # ワーカーへWS pushする (ワーカーは記録のみ)
+        self.partial_enabled = env_flag("PARTIAL_ENABLED")
         # 発話判定: silero (既定、学習済みモデル) / energy (従来の音量閾値)
         self.vad_engine = (
             os.environ.get("VAD_ENGINE", "silero").strip().lower() or "silero"
@@ -688,10 +684,6 @@ class VoiceBot:
         )
         self._current_source = None
         self._heard = self._reflex.heard
-        # WS直結 (ws_enabled時のみ run() で開始。OFF時はNoneのまま)
-        self._ws_client: WsClient | None = None
-        self._ws_task: asyncio.Task | None = None
-        self._ws_filler_tasks: set[asyncio.Task] = set()
         # partial文字起こし: 話者ごとのタイミング判定と、
         # partial/finalで共有する utterance_client_id のFIFO
         self._partial_trackers: dict[int, reflex.PartialTracker] = {}
@@ -925,172 +917,6 @@ class VoiceBot:
             self.barge_detectors[uid] = detector
         return detector
 
-    # -- WS直結 (ws_enabled時のみ。OFF時は全て素通りして従来HTTP) --
-    @property
-    def _ws_connected(self) -> bool:
-        return self._ws_client is not None and self._ws_client.connected
-
-    async def _send_ws(self, frame: dict, label: str) -> bool:
-        """WS送信を試す。失敗理由をログして False (呼び出し側がHTTPへ)。"""
-        if not self._ws_connected:
-            if getattr(self.cfg, "ws_enabled", False):
-                emit("verbose",
-                     f"[voice-bot] ws: {label}は未接続のため"
-                     "HTTPへフォールバックします (not_connected)",
-                     flush=True)
-            return False
-        if await self._ws_client.send_frame(frame):
-            return True
-        emit("quiet",
-             f"[voice-bot] ws: {label}の送信に失敗したため"
-             "HTTPへフォールバックします (send_failed)",
-             flush=True)
-        return False
-
-    def _start_ws_client(self) -> None:
-        """hybrid + ws_enabled のときだけWSクライアントタスクを開始する。"""
-        if not getattr(self.cfg, "ws_enabled", False):
-            return
-        if self.cfg.mode != "hybrid":
-            emit("verbose",
-                 "[voice-bot] ws: hybridモード以外ではWS直結を使いません",
-                 flush=True)
-            return
-        if not self.cfg.ws_url or not self.cfg.ws_token:
-            emit("quiet",
-                 "[voice-bot] ws: ws_enabled ですが ws_url / ws_token が"
-                 "未設定のためWS直結は使わずHTTPのみで続けます",
-                 flush=True)
-            return
-        self._ws_client = WsClient(
-            self.cfg.ws_url, self.cfg.ws_token, self._on_ws_frame)
-        self._ws_task = asyncio.create_task(self._ws_client.run())
-        emit("normal",
-             "[voice-bot] ws: ワーカーへのWebSocket直結を開始します"
-             " (未接続時はHTTPへフォールバック)",
-             flush=True)
-
-    async def _stop_ws_client(self) -> None:
-        client, task = self._ws_client, self._ws_task
-        self._ws_client = None
-        self._ws_task = None
-        if client is not None:
-            await client.stop()
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    async def _on_ws_frame(self, frame: dict) -> None:
-        frame_type = frame.get("type")
-        if frame_type == "reply_sentence":
-            if self._enqueue_ws_reply(frame) \
-                    and self._ws_client is not None:
-                await self._ws_client.send_frame(
-                    ws_proto.ack_frame(frame["id"]))
-        elif frame_type == "filler":
-            # 再生で受信ループを塞がないよう別タスクで出す
-            task = asyncio.create_task(self._handle_ws_filler(frame))
-            self._ws_filler_tasks.add(task)
-            task.add_done_callback(self._ws_filler_tasks.discard)
-        else:
-            emit("verbose",
-                 f"[voice-bot] ws: 未対応フレーム {frame_type} を無視しました",
-                 flush=True)
-
-    def _enqueue_ws_reply(self, frame: dict) -> bool:
-        """WS返答文を既存の返答キューへ入れる (破棄/処理済みを尊重)。"""
-        reply = {
-            "id": frame.get("id"),
-            "delivery": frame.get("delivery") or "text",
-            "text": str(frame.get("text") or ""),
-            "in_reply_to": frame.get("in_reply_to"),
-            "_generation": self._reply_generation,
-        }
-        rid = str(reply["id"])
-        if not self._hybrid_joined:
-            # HTTPポーリング同様、参加中だけ受け取る。ackも処理済みも
-            # 付けない (参加後の再送に期待する)
-            emit("verbose",
-                 f"[voice-bot] ws: 未参加のため返答 id={rid} を"
-                 "受け取りません",
-                 flush=True)
-            return False
-        self._note_reply_id_seen(reply["id"])
-        if rid in self.processed_reply_ids \
-                or rid in self._inflight_reply_ids:
-            emit("verbose",
-                 f"[voice-bot] ws: 処理済み返答 id={rid} を無視しました",
-                 flush=True)
-            return False
-        if self._is_discarded_reply(reply):
-            self.processed_reply_ids.add(rid)
-            emit("verbose",
-                 f"[voice-bot] ws: 破棄済み返答 id={rid} を再生しません",
-                 flush=True)
-            return False
-        try:
-            self.reply_queue.put_nowait(reply)
-        except asyncio.QueueFull:
-            # ackを返さず、処理済みにもしない (再送に期待する)
-            emit("quiet",
-                 "[voice-bot] ws: 返答キューが満杯のため"
-                 f"返答 id={rid} を受け取れませんでした",
-                 flush=True)
-            return False
-        self._inflight_reply_ids.add(rid)
-        emit("verbose",
-             f"[voice-bot] ws: 返答文を受信しました (id={rid}、"
-             f"{len(reply['text'])}文字)",
-             flush=True)
-        return True
-
-    async def _handle_ws_filler(self, frame: dict) -> None:
-        """WSフィラー: キャッシュ優先、無ければ宅内TTSで合成して再生。"""
-        text = str(frame.get("text") or "").strip()
-        in_reply_to = frame.get("in_reply_to")
-        if in_reply_to is not None and str(in_reply_to) \
-                in self._discarded_in_reply_to:
-            emit("verbose",
-                 "[voice-bot] ws: 破棄済み発話へのフィラーを無視しました",
-                 flush=True)
-            return
-        if self.playing:
-            emit("verbose",
-                 "[voice-bot] ws: 再生中のためフィラーを出しません",
-                 flush=True)
-            return
-        if self.vc is None or not self.vc.is_connected():
-            emit("verbose",
-                 "[voice-bot] ws: VC未接続のためフィラーを出しません",
-                 flush=True)
-            return
-        if self._filler_cache:
-            emit("normal",
-                 "[voice-bot] ws: フィラーを再生します (キャッシュ)",
-                 flush=True)
-            await self._play_filler_cache()
-            return
-        if self.tts_engine is not None and text:
-            emit("normal",
-                 "[voice-bot] ws: フィラーを宅内合成して再生します "
-                 f"({len(text)}文字)",
-                 flush=True)
-            try:
-                path = await asyncio.to_thread(
-                    self.tts_engine.synthesize, text)
-            except Exception as e:  # noqa: BLE001
-                emit("quiet",
-                     f"[voice-bot] ws: フィラー合成に失敗しました: {e!r}",
-                     flush=True)
-                return
-            await self.play_path(Path(path))
-            return
-        emit("normal",
-             "[voice-bot] ws: フィラーを受信しましたが再生手段が"
-             "ありません (filler_enabled+宅内TTSで有効化)",
-             flush=True)
-
-    # -- partial文字起こしのセッションID管理 --
     def _partial_tracker(self, uid: int) -> reflex.PartialTracker:
         tracker = self._partial_trackers.get(uid)
         if tracker is None:
@@ -1389,9 +1215,9 @@ class VoiceBot:
                     continue
                 ready: list[tuple[int, bytes]] = []
                 partial = None
-                # partialはWS接続中+宅内STTのときだけ (OFF時は従来どおり)
+                # partialは設定ON+宅内STTのときだけ (OFF時は従来どおり)
                 partial_enabled = (
-                    self._ws_connected
+                    getattr(self.cfg, "partial_enabled", False)
                     and self.cfg.mode == "hybrid"
                     and getattr(self.cfg, "stt_location", "worker") == "ha"
                     and self.engine is not None)
@@ -1459,23 +1285,18 @@ class VoiceBot:
             text = (text or "").strip()
             if not text:
                 return
-            frame = ws_proto.transcript_partial_frame(
-                utterance_client_id=client_id, text=text,
-                seconds=seconds, name=name, user_id=uid)
-            if self._ws_connected and await self._ws_client.send_frame(
-                    frame):
+            await self.bridge.post_event(
+                "transcript_partial",
+                {"utterance_client_id": client_id,
+                 "text": text[:2000], "seconds": seconds,
+                 "name": name, "user_id": str(uid)})
+            emit("verbose",
+                 f"[voice-bot] partialを送信しました "
+                 f"({seconds:.1f}秒、{len(text)}文字)",
+                 flush=True)
+            if self.cfg.debug_log_content:
                 emit("verbose",
-                     f"[voice-bot] ws: partialを送信しました "
-                     f"({seconds:.1f}秒、{len(text)}文字)",
-                     flush=True)
-                if self.cfg.debug_log_content:
-                    emit("verbose",
-                         f"[voice-bot] (debug) partial: 「{text}」",
-                         flush=True)
-            else:
-                emit("verbose",
-                     "[voice-bot] ws: partial送信を見送りました "
-                     "(未接続または送信失敗)",
+                     f"[voice-bot] (debug) partial: 「{text}」",
                      flush=True)
         except Exception as e:  # noqa: BLE001 - partialで常駐を落とさない
             emit("verbose",
@@ -1696,20 +1517,6 @@ class VoiceBot:
         if not text:
             return
         client_id = utterance_client_id or uuid.uuid4().hex
-        # WS接続中は transcript_final を先に試し、失敗時だけHTTPへ
-        if getattr(self.cfg, "ws_enabled", False):
-            frame = ws_proto.transcript_final_frame(
-                utterance_client_id=client_id, text=text,
-                seconds=seconds, name=name, user_id=user_id,
-                stt_engine=self.engine.name)
-            if await self._send_ws(frame, "transcript_final"):
-                self._note_utterance_posted(client_id)
-                emit("normal",
-                    f"[voice-bot] ws: transcriptを送信しました "
-                    f"(id={client_id}, {self.engine.name}、"
-                    f"文字起こし{stt_sec:.1f}秒)",
-                    flush=True)
-                return
         try:
             utterance_id = await self._with_retry(
                 "transcript送信",
@@ -1767,42 +1574,6 @@ class VoiceBot:
                 emit("normal", "[voice-bot] opus圧縮できないためwavで送信します",
                       flush=True)
         client_id = utterance_client_id or uuid.uuid4().hex
-        # WS接続中は chunk+final を先に試し、失敗時だけHTTPへ。
-        # 途中まで送れた場合もfinal未送信ならワーカー側で発話に
-        # ならない前提で、HTTP再送を正とする
-        if getattr(self.cfg, "ws_enabled", False) and self._ws_connected:
-            audio_format = filename.rsplit(".", 1)[-1]
-            chunks = ws_proto.audio_chunk_frames(
-                audio, utterance_client_id=client_id,
-                audio_format=audio_format)
-            sent = True
-            for chunk in chunks:
-                if not await self._ws_client.send_frame(chunk):
-                    sent = False
-                    break
-            if sent:
-                sent = await self._ws_client.send_frame(
-                    ws_proto.audio_final_frame(
-                        utterance_client_id=client_id, seconds=seconds,
-                        name=name, user_id=user_id,
-                        audio_format=audio_format, chunks=len(chunks)))
-            if sent:
-                self._note_utterance_posted(client_id)
-                emit("normal",
-                    f"[voice-bot] ws: 発話を送信しました (id={client_id}, "
-                    f"{audio_format} {len(audio) / 1024:.1f}KB、"
-                    f"{len(chunks)}チャンク)",
-                    flush=True)
-                return
-            emit("quiet",
-                 "[voice-bot] ws: 発話音声の送信に失敗したため"
-                 "HTTPへフォールバックします (send_failed)",
-                 flush=True)
-        elif getattr(self.cfg, "ws_enabled", False):
-            emit("verbose",
-                 "[voice-bot] ws: 発話音声は未接続のため"
-                 "HTTPへフォールバックします (not_connected)",
-                 flush=True)
         try:
             try:
                 utterance_id = await self._with_retry(
@@ -1874,15 +1645,6 @@ class VoiceBot:
             payload["names"] = names
         if user_ids:
             payload["user_ids"] = [str(v) for v in user_ids]
-        # WS接続中は joined/left/heard を先に試し、失敗時だけHTTPへ
-        if getattr(self.cfg, "ws_enabled", False) \
-                and event_type in ("joined", "left", "heard"):
-            frame = ws_proto.event_frame(event_type, **payload)
-            if await self._send_ws(frame, f"{label}イベント"):
-                emit("verbose",
-                     f"[voice-bot] ws: {label}イベントを送信しました",
-                     flush=True)
-                return True
         payload = payload or None
         client_id = uuid.uuid4().hex
         try:
@@ -2605,7 +2367,6 @@ class VoiceBot:
                   return 1
 
         await self.prepare_filler_cache()
-        self._start_ws_client()
 
         intents = discord.Intents.default()
         intents.voice_states = True
@@ -3040,7 +2801,6 @@ class VoiceBot:
                 await bot.stop_reply_tasks()
                 await disconnect_vc()
             # left送信をWSで送れるよう、退出処理の後に止める
-            await bot._stop_ws_client()
             await bot.bridge.close()
             if bot.tts_engine is not None and hasattr(bot.tts_engine, "close"):
                 await asyncio.to_thread(bot.tts_engine.close)
@@ -3060,7 +2820,6 @@ class VoiceBot:
             await client.start(self.cfg.token)
         finally:
             stop_task.cancel()
-            await bot._stop_ws_client()
             if bot.tts_engine is not None and hasattr(bot.tts_engine, "close"):
                 await asyncio.to_thread(bot.tts_engine.close)
                 bot.tts_engine = None
@@ -3076,7 +2835,7 @@ def main() -> int:
     cfg = Config()
     # 子プロセス (ffmpeg / TTS worker) へ秘密を継承させない。
     # 必要な値は cfg / bridge が保持している
-    for secret in ("DISCORD_BOT_TOKEN", "SUPERVISOR_TOKEN", "WS_TOKEN"):
+    for secret in ("DISCORD_BOT_TOKEN", "SUPERVISOR_TOKEN"):
         os.environ.pop(secret, None)
     if set(cfg.allowed_user_ids) == set(ALLOWED_FAIL_CLOSED):
         emit("quiet",

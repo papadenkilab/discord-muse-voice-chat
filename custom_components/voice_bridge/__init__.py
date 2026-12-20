@@ -64,6 +64,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.http import HomeAssistantView
 
 from .const import DOMAIN
+from .ws_hub import MAX_FRAME_BYTES, RateLimiter, WsHub, validate_worker_frame
 from .storage import (
     MAX_EVENT_BYTES,
     MAX_FILE_BYTES,
@@ -86,6 +87,7 @@ _LOGGER = logging.getLogger(__name__)
 # and resolve the current store dynamically; unloading the entry drops
 # the store and every view answers 503 until the entry is loaded again.
 _VIEWS_REGISTERED = f"{DOMAIN}_views_registered"
+_WS_HUB = f"{DOMAIN}_ws_hub"
 _MAX_FIELDS = 16
 _MAX_FIELD_BYTES = 8192
 
@@ -107,6 +109,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             ReplyFileView(hass),
             EventView(hass),
             EventsView(hass),
+            WebSocketView(hass),
         ):
             hass.http.register_view(view)
     return True
@@ -119,6 +122,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     store = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     if store is not None:
         store.close()
+    hub = hass.data.get(_WS_HUB)
+    if hub is not None:
+        await hub.close_all()
     return True
 
 
@@ -166,6 +172,25 @@ class _BaseView(HomeAssistantView):
             text='{"error": "voice_bridge is not loaded"}',
             content_type="application/json",
         )
+
+    @property
+    def hub(self) -> WsHub:
+        hub = self._hass.data.get(_WS_HUB)
+        if hub is None:
+            hub = WsHub()
+            self._hass.data[_WS_HUB] = hub
+        return hub
+
+    async def _notify_workers(self, kind: str, item: dict) -> None:
+        """Push a stored utterance/event to WS-connected workers.
+
+        Best effort: the worker also polls over https, so a failed
+        push only loses latency, never the item.
+        """
+        try:
+            await self.hub.broadcast_store_item(kind, item)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("voice_bridge ws push failed", exc_info=True)
 
 
 async def _read_multipart(
@@ -327,6 +352,7 @@ class UtteranceUploadView(_BaseView):
             return _storage_error_response(err)
         except OSError as err:
             return _os_error_response(err)
+        await self._notify_workers("utterances", item)
         return web.json_response(
             {
                 "id": item["id"],
@@ -543,6 +569,116 @@ class EventView(_BaseView):
             return _storage_error_response(err)
         except OSError as err:
             return _os_error_response(err)
+        await self._notify_workers("events", item)
         return web.json_response(
             {"id": item["id"], "created_at": item["created_at"]}
         )
+
+
+class WebSocketView(_BaseView):
+    """Worker WebSocket endpoint: wss://<ha>/api/voice_bridge/ws.
+
+    HA auth (admin long-lived Bearer token, same as the REST API)
+    authenticates the handshake; TLS comes from HA's https setup.
+    The worker connects out to HA -- no port is opened on the worker
+    and the add-on hop stays supervisor HTTP + long-poll.
+    """
+
+    url = "/api/voice_bridge/ws"
+    name = "api:voice_bridge:ws"
+
+    async def get(self, request: web.Request) -> web.WebSocketResponse:
+        store = self.store  # 503 when the integration is not loaded
+        ws = web.WebSocketResponse(
+            heartbeat=30.0, max_msg_size=MAX_FRAME_BYTES)
+        await ws.prepare(request)
+        hub = self.hub
+        limiter = RateLimiter()
+        invalid = 0
+        greeted = False
+        try:
+            async for msg in ws:
+                if msg.type is not web.WSMsgType.TEXT:
+                    if msg.type in (web.WSMsgType.ERROR,
+                                    web.WSMsgType.CLOSE):
+                        break
+                    continue
+                if not limiter.allow():
+                    await ws.close(code=1008, message=b"rate limited")
+                    break
+                try:
+                    frame = json.loads(msg.data)
+                except (ValueError, RecursionError):
+                    frame = None
+                error = validate_worker_frame(frame)
+                if error is not None:
+                    invalid += 1
+                    await ws.send_json(
+                        {"v": 1, "type": "error", "error": error})
+                    if invalid >= 5 or not greeted:
+                        await ws.close(code=1008)
+                        break
+                    continue
+                frame_type = frame["type"]
+                if not greeted:
+                    if frame_type != "hello":
+                        await ws.send_json(
+                            {"v": 1, "type": "error",
+                             "error": "hello required"})
+                        await ws.close(code=1008)
+                        break
+                    greeted = True
+                    hub.register(ws)
+                    latest = {}
+                    for kind in ("utterances", "events", "replies"):
+                        try:
+                            latest[kind] = await request.app[
+                                "hass"].async_add_executor_job(
+                                store.latest_id, kind)
+                        except Exception:  # noqa: BLE001
+                            latest[kind] = None
+                    await ws.send_json(
+                        {"v": 1, "type": "hello_ok", "latest": latest})
+                    _LOGGER.info(
+                        "voice_bridge ws: worker connected (%d total)",
+                        hub.worker_count)
+                    continue
+                if frame_type == "ping":
+                    await ws.send_json(
+                        {"v": 1, "type": "pong", "id": frame.get("id")})
+                elif frame_type in ("reply_sentence", "filler"):
+                    try:
+                        item = await request.app[
+                            "hass"].async_add_executor_job(
+                            lambda: store.add_reply_text(
+                                str(frame["text"])[:2000],
+                                str(frame["in_reply_to"])
+                                if frame.get("in_reply_to") is not None
+                                else None,
+                                str(frame["id"])
+                                if frame.get("id") is not None else None,
+                                idempotency_key=(
+                                    str(frame["idempotency_key"])
+                                    if frame.get("idempotency_key")
+                                    else None),
+                            )
+                        )
+                    except StorageError as err:
+                        await ws.send_json(
+                            {"v": 1, "type": "error",
+                             "error": str(err),
+                             "ack_id": frame.get("id")})
+                        continue
+                    # Stored reply wakes the add-on long poll at once.
+                    await ws.send_json(
+                        {"v": 1, "type": "ack",
+                         "ack_id": frame.get("id"),
+                         "stored_id": item["id"]})
+                # pong / ack from worker: nothing to do
+        finally:
+            hub.unregister(ws)
+            if greeted:
+                _LOGGER.info(
+                    "voice_bridge ws: worker disconnected (%d left)",
+                    hub.worker_count)
+        return ws

@@ -59,12 +59,6 @@ configuration:
   filler_delay_seconds:
     name: フィラー遅延
     description: 発話送信からこの秒数返答再生が始まらなければフィラーを出します（既定2.5）。
-  ws_enabled:
-    name: WebSocket直結（試作）
-    description: VMワーカーへWebSocketで直結し、文字起こし・途中経過・返答文・フィラーをやり取りします（既定OFF）。未接続・送信失敗時は従来のHTTP（voice_bridge）へフォールバックします。WS対応ワーカーが必要です。
-  ws_url:
-    name: WebSocket URL
-    description: ワーカーのWebSocketエンドポイント（ws:// または wss://）。ws_enabled がONのときだけ使います。
-  ws_token:
-    name: WebSocketトークン
-    description: ワーカーWebSocketのhello認証用共有トークン。宅外に出さないでください。
+  partial_enabled:
+    name: 部分文字起こし（試作）
+    description: 宅内文字起こし時に途中経過を統合へ送り、ワーカーへpushします（既定OFF、記録のみで返答しません）。
