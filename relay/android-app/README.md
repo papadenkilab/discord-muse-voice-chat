@@ -262,6 +262,7 @@ v0.1.1: Voice Gatewayのendpointパス（チャンネルID）を保持するよ�
 - targetSdk 34。Android 15 (API 35) 以降では dataSync FGS に
   6時間/日の上限があるため、targetSdk を上げる際は要再検討。
 - パッケージ名 `io.github.papadenkilab.discordmusevoice`。配布APKはリリース署名
+- 配布APKはPlayストア外からのインストールになるため、端末によっては「危険なアプリ」等の警告が出ることがあります。不安な場合は、各自のMuseにソースコードのセキュリティチェックをしてもらったうえで、自分でコンパイルし直して使うのがおすすめです
   (`build.sh` の RELEASE_KEYSTORE 等の環境変数で指定。未設定時はデバッグ署名)。
 - XChaCha20-Poly1305 の Poly1305 は BigInteger 実装で定数時間ではない。
 - Voice Gateway READY の UDP送信先は公開IPのみ許可する。正規の

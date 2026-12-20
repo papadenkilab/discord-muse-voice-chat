@@ -76,6 +76,7 @@ Android中継アプリはPixel 8a＋Tailscale経由で、VC参加・挨拶・復
   - APIの待ち受けは**既定でループバック（`127.0.0.1`）のみ**です。別マシンのワーカーから接続する場合は、`bind_host` をLAN / Tailscale等のプライベート経路のアドレス（または `0.0.0.0`）に変更してください。外部向けにすると起動時に警告が出ます
   - TLS証明書と鍵（`tls_cert_file` / `tls_key_file`）を両方指定するとHTTPS待ち受けになります
 - Android: [Releases](https://github.com/papadenkilab/discord-muse-voice-chat/releases) のAPKをインストールするか、`relay/android-app/` をビルドしてインストールし、Botトークン、ボイスチャンネルID、`bridge_token` を入力して開始。画面に端末のIPv4 / IPv6が表示され、タップでコピーできる。トークンはAndroid Keystoreで暗号化して保存されます
+  - 配布APKはPlayストア外からのインストールになるため、端末によっては「危険なアプリ」等の警告が出ることがあります。不安な場合は、各自のMuseにソースコードのセキュリティチェックをしてもらったうえで、自分でコンパイルし直して使うのがおすすめです（ビルド手順は `relay/android-app/README.md`）
   - Android版の待ち受けアドレスは設定画面で指定できます（既定はIPv4全インターフェース `0.0.0.0`。同一端末のワーカーなら `127.0.0.1`、経路が決まっているなら特定のLAN / Tailscaleアドレスへ絞ることを推奨）。**発話者の許可リストはありません**。対象VCに入れる人を信頼できる範囲に限ってください（他Botの発話は除外されます）
 - ワーカー側は `bridge_mode: "relay"`、`relay_base_url` に中継のURL、同じ `bridge_token` を設定
 
