@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.12
+
+- 0.1.11でアドオンが `ModuleNotFoundError: loglevel` で起動しない問題を修正: DockerfileのCOPY一覧に新規モジュール `loglevel.py` が漏れていた。あわせて、ローカルモジュールのimportが全てDockerfileのCOPYに含まれることを検証するテストを追加し、再発を防ぐ
+
 ## 0.1.11
 
 - ログ量設定 `log_level`（quiet / normal 既定 / verbose）を追加: quietは警告・エラーと参加/退出のみ、normalは主要イベント（参加・発話/transcript送信・返答再生）と計測サマリ、verboseはライブラリINFOと詳細診断も出す。従来normalでも出ていたdiscord.py / voice_recvのINFO（WS payloadのextra keys警告、RTCP通知、ハンドシェイク行）はverboseのときだけ出すようにし、切断などのWARNING以上は全レベルで残す。エラー・トレースバックは全レベルで出す。文字起こし内容の出力可否は従来どおり `debug_log_content` が別に制御する。Python中継も環境変数 `LOG_LEVEL` で同様に切り替えられる

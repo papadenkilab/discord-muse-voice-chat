@@ -1668,3 +1668,39 @@ def test_run_addon_log_level_env():
     assert env["LOG_LEVEL"] == "quiet"
     env = run_addon.options_to_env({"log_level": "verbose"})
     assert env["LOG_LEVEL"] == "verbose"
+
+
+def test_dockerfile_copies_all_local_imports():
+    """Dockerfile COPY漏れで起動時ModuleNotFoundErrorにならないこと。
+
+    アドオン内の全.pyがimportするローカルモジュールが、Dockerfileの
+    COPY一覧に含まれているか検証する (0.1.11 loglevel.py漏れの再発防止)。
+    """
+    import ast
+    import re
+
+    addon_dir = Path(__file__).parent.parent / "discord_voice_spike"
+    dockerfile = (addon_dir / "Dockerfile").read_text(encoding="utf-8")
+    copied = set()
+    for line in dockerfile.splitlines():
+        line = line.strip()
+        if line.startswith("COPY ") and "--from" not in line:
+            parts = line.split()[1:]
+            copied.update(parts[:-1])  # 最後は宛先
+    local_modules = {p.stem for p in addon_dir.glob("*.py")}
+    missing = []
+    for py in sorted(addon_dir.glob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module.split(".")[0]]
+            for name in names:
+                if name in local_modules and f"{name}.py" not in copied:
+                    missing.append(f"{py.name}: import {name}")
+    assert not missing, f"Dockerfile COPY漏れ: {missing}"
+    # エントリポイント自体もCOPYされていること
+    for entry in ("voice_bot.py", "run_addon.py", "run.sh"):
+        assert entry in copied, f"{entry} がDockerfile COPYに無い"

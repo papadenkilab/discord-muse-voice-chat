@@ -40,7 +40,7 @@ Discordのボイスチャンネルで、AIアシスタントと音声で会話�
 
 | ディレクトリ | 内容 | バージョン |
 |---|---|---|
-| `addon/` | Home Assistantアドオン（耳と口）。`discord_voice_spike/` をHAのローカルアドオンとして配置 | v0.1.11（chibi宅内合成・宅内文字起こし・Haas ONNX int8・ログ量設定） |
+| `addon/` | Home Assistantアドオン（耳と口）。`discord_voice_spike/` をHAのローカルアドオンとして配置 | v0.1.12（chibi宅内合成・宅内文字起こし・Haas ONNX int8・ログ量設定） |
 | `custom_components/` | Home Assistant統合 `voice_bridge`（発話・返答・イベントの受け渡しAPI、HACS対応） | v0.1.4（opus発話・text返答・transcript発話対応） |
 | `vm-worker/` | 頭脳側ワーカー（文字起こし・返答キュー・音声合成） | v0.1 |
 | `relay/` | Home Assistantなしで動く中継アプリ（Windows / Linux / Termux） | Python版 v0.1 |
