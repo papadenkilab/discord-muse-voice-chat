@@ -1,6 +1,6 @@
 # Android 対応について
 
-結論: **Windows 優先。Android はネイティブアプリ (方式B) と Termux (方式A) の両方を用意したが実機未検証。**
+結論: **Android はネイティブアプリ (方式B) が実機で通し確認済み。Termux (方式A) は未検証。**
 コード自体は共通 (`relay/` 配下) で、プラットフォーム差は入口スクリプトと
 依存の入れ方だけに閉じている。
 
@@ -25,13 +25,14 @@
 - 常駐時の注意: Android のバッテリー最適化で Termux が止められやすい。
   最適化の無効化と `termux-wake-lock` の併用が前提になる見込み。
 
-## 方式B: ネイティブ Android アプリ (実装済み・実機未検証)
+## 方式B: ネイティブ Android アプリ (実機確認済み)
 
-`../android-app/` に Java 製アプリがある (v0.1)。Foreground Service
+`../android-app/` に Java 製アプリがある (v0.1.1)。Foreground Service
 常駐、Discord Gateway / Voice Gateway / UDP / DAVE (libdave-jvm、
 arm64-v8a) 自前実装、voice_bridge 互換APIサーバー、エネルギーVAD。
 対象VCに人がいる間だけ参加する。ビルド・使い方・既知の制限は
-`../android-app/README.md` を参照。実機での動作は未検証。
+`../android-app/README.md` を参照。Pixel 8a + Tailscale 経由で、
+VC参加・挨拶・復唱・Muse返答まで通し確認済み (2026-12-20)。
 
 ## 方式C: 実用上の代替
 
