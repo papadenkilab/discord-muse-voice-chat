@@ -10,7 +10,7 @@ import java.util.Map;
  * Discord VC参加まわりの純Java部分のデスクトップ単体テスト (APK外)。
  * 実行:
  *   javac -encoding UTF-8 -d /tmp/vt \
- *     src/io/github/papadenkilab/discordmusevoice/{Json,WsClient,VoiceIp,XChaCha20Poly1305,TransportCrypto,Vad,ReplyAudio,Rtp,PcmNormalize,RtpReplay,LogStore,OggOpusMuxer}.java \
+ *     src/io/github/papadenkilab/discordmusevoice/{Json,WsClient,VoiceIp,XChaCha20Poly1305,TransportCrypto,Vad,ReplyAudio,Rtp,PcmNormalize,RtpReplay,LogStore,OggOpusMuxer,ChibiVoice}.java \
  *     tests/stubs/android/util/Log.java tests/VoiceUnitTest.java
  *   java -cp /tmp/vt io.github.papadenkilab.discordmusevoice.VoiceUnitTest
  */
@@ -36,6 +36,7 @@ public class VoiceUnitTest {
         testVoiceIp();
         testLogRedact();
         testOggOpusMuxer();
+        testChibiVoice();
         System.out.println("passed=" + passed + " failed=" + failed);
         if (failed > 0) System.exit(1);
     }
@@ -651,5 +652,31 @@ public class VoiceUnitTest {
         check("ogg mux empty packets null",
                 OggOpusMuxer.mux(OggOpusMuxer.opusHead16kMono(0),
                         new java.util.ArrayList<>(), 960, 0, 0) == null);
+    }
+
+    private static void testChibiVoice() {
+        check("chibi voice default mio",
+                "mio".equals(ChibiVoice.normalize(null))
+                        && "mio".equals(ChibiVoice.normalize(""))
+                        && "mio".equals(ChibiVoice.normalize("unknown")));
+        check("chibi voice yamato kept",
+                "yamato".equals(ChibiVoice.normalize("yamato"))
+                        && "mio".equals(ChibiVoice.normalize(" mio ")));
+        // 24kHzモノラル -> 48kHzステレオ (各サンプル2フレーム複製)
+        byte[] mono = {0x01, 0x02, (byte) 0xFE, (byte) 0xFF};
+        byte[] stereo = ChibiVoice.pcm24MonoTo48Stereo(mono);
+        check("chibi pcm conversion length", stereo.length == 16);
+        check("chibi pcm conversion duplicates samples",
+                stereo[0] == 0x01 && stereo[1] == 0x02
+                        && stereo[2] == 0x01 && stereo[3] == 0x02
+                        && stereo[4] == 0x01 && stereo[5] == 0x02
+                        && stereo[8] == (byte) 0xFE
+                        && stereo[9] == (byte) 0xFF
+                        && stereo[14] == (byte) 0xFE
+                        && stereo[15] == (byte) 0xFF);
+        check("chibi pcm conversion empty",
+                ChibiVoice.pcm24MonoTo48Stereo(null).length == 0
+                        && ChibiVoice.pcm24MonoTo48Stereo(new byte[0]).length == 0
+                        && ChibiVoice.pcm24MonoTo48Stereo(new byte[1]).length == 0);
     }
 }

@@ -74,6 +74,10 @@ public class BridgeStore {
         // replies
         public String text;
         public String inReplyTo;
+        /** 返答の配送方式。"text" は音声ファイルなしで text を
+         *  端末内 chibi-tts で合成する (HA統合 0.1.2 と同一契約)。
+         *  音声返答は null (公開JSONでは "audio")。 */
+        public String delivery;
         // events
         public String type;
         public String payloadJson; // 生JSON (null可)
@@ -560,6 +564,42 @@ public class BridgeStore {
         return item;
     }
 
+    /**
+     * text-only 返答を保存する (HA統合 storage.add_reply_text と同一契約)。
+     * 音声ファイルは作らず delivery="text"、filename=null、
+     * content_type="text/plain"。再生側が text を端末内で合成する。
+     * 空文は拒否する (ワーカーが audio へフォールバックできるよう
+     * 400 にする)。冪等キーの重複は既存項目を返す。
+     */
+    public synchronized Item addReplyText(String text, String inReplyTo,
+                                          String clientId,
+                                          String idempotencyKey)
+            throws StorageException {
+        String trimmed = text == null ? "" : text.trim();
+        if (trimmed.isEmpty()) {
+            throw new StorageException("text reply is empty");
+        }
+        String key = resolveIdempotencyKey(clientId, idempotencyKey);
+        Item existing = findDuplicate("replies", key);
+        if (existing != null) return existing;
+        Item item = newItem();
+        item.filename = null;
+        item.contentType = "text/plain";
+        item.delivery = "text";
+        item.text = cap(trimmed, MAX_TEXT_CHARS);
+        item.inReplyTo = inReplyTo == null ? null : cap(inReplyTo, 64);
+        item.fileBytes = item.text.getBytes(
+                StandardCharsets.UTF_8).length;
+        item.clientId = key;
+        item.idempotencyKey = key;
+        index.get("replies").add(item);
+        latestByKind.put("replies",
+                Math.max(latestByKind.get("replies"), item.id));
+        prune("replies");
+        notifyAll(); // ロングポーリング起床用
+        return item;
+    }
+
     public synchronized Item addEvent(String type, String payloadJson)
             throws StorageException {
         return addEvent(type, payloadJson, null, null);
@@ -770,6 +810,8 @@ public class BridgeStore {
         }
         for (Item item : index.get(kind)) {
             if (item.id == id) {
+                // text返答は音声ファイルを持たない (HA統合と同一)
+                if (item.filename == null) return null;
                 File f = new File(new File(baseDir, kind), item.filename);
                 if (!f.isFile()) return null;
                 return new Object[]{f, item.filename, item.contentType};
@@ -808,8 +850,15 @@ public class BridgeStore {
             sb.append(",\"text\":").append(jsonString(item.text == null ? "" : item.text));
             sb.append(",\"in_reply_to\":")
               .append(item.inReplyTo == null ? "null" : jsonString(item.inReplyTo));
-            sb.append(",\"filename\":").append(jsonString(item.filename));
-            sb.append(",\"content_type\":").append(jsonString(item.contentType));
+            if ("text".equals(item.delivery)) {
+                sb.append(",\"delivery\":\"text\"");
+                sb.append(",\"filename\":null");
+                sb.append(",\"content_type\":\"text/plain\"");
+            } else {
+                sb.append(",\"delivery\":\"audio\"");
+                sb.append(",\"filename\":").append(jsonString(item.filename));
+                sb.append(",\"content_type\":").append(jsonString(item.contentType));
+            }
         } else if ("events".equals(kind)) {
             sb.append(",\"type\":").append(jsonString(item.type == null ? "" : item.type));
             if (item.userIds != null && !item.userIds.isEmpty()) {

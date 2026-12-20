@@ -36,7 +36,11 @@ import java.util.concurrent.TimeUnit;
  * - 受信: DAVE復号 -> Opusデコード (MediaCodec) -> エネルギーVADで区切り
  *   -> 16kHzモノラルopus (失敗時wav) を BridgeStore へ utterance 登録。
  * - 送信: BridgeStore の reply (wav / Ogg Opus) をデコードして再生。
- *   再生中の割り込み発話で停止し、未再生の返答を破棄する。
+ *   delivery=text の返答は端末内 chibi-tts で合成して再生する
+ *   (ワーカー reply_delivery=text 用。音声返答との混在・ID順維持)。
+ *   合成/デコードは単一の先読みスレッドで直列に行い、再生と並行する
+ *   (HAアドオンの reply_download_loop / reply_play_loop と同じ構成)。
+ *   再生中の割り込み発話で停止し、未再生・合成待ちの返答を破棄する。
  * - joined / left イベントを BridgeStore へ登録。
  *
  * Botトークンはこのクラス内と Gateway/Voice Gateway への送信以外に使わない
@@ -45,6 +49,28 @@ import java.util.concurrent.TimeUnit;
 final class DiscordVoiceClient {
     interface StatusListener {
         void onStatus(String status);
+    }
+
+    /** text返答の端末内合成 (chibi-tts)。実装は RelayService 側。 */
+    interface TextSynthesizer {
+        /** 先行初期化。失敗しても例外を出さないこと。 */
+        void warmUp();
+        /**
+         * 1文を合成して 48kHzステレオ16bit PCM を返す。
+         * cancelled が真になったら速やかに中断すること。
+         */
+        byte[] synthesizePcm48Stereo(String text,
+                java.util.function.BooleanSupplier cancelled) throws Exception;
+    }
+
+    /** 先読み済み返答 (合成/デコード済みPCM)。 */
+    private static final class PreparedReply {
+        final BridgeStore.Item item;
+        final byte[] pcm;
+        PreparedReply(BridgeStore.Item item, byte[] pcm) {
+            this.item = item;
+            this.pcm = pcm;
+        }
     }
 
     private static final String GATEWAY_URL =
@@ -58,10 +84,12 @@ final class DiscordVoiceClient {
     private final long channelId;
     private final BridgeStore store;
     private final StatusListener statusListener;
+    private final TextSynthesizer textSynthesizer;
 
     private volatile boolean running = false;
     private Thread gatewayThread;
     private Thread pollerThread;
+    private Thread prepareThread;
     private Thread playbackThread;
     private Thread utteranceThread;
 
@@ -127,6 +155,14 @@ final class DiscordVoiceClient {
     // 返答
     private final BlockingQueue<BridgeStore.Item> replyQueue =
             new LinkedBlockingQueue<>(32);
+    /** 合成/デコード済み返答 (ID順)。先読みしすぎてメモリを圧迫
+     *  しないよう小さめにし、満杯時は先読み側が待つ。 */
+    private final BlockingQueue<PreparedReply> preparedQueue =
+            new LinkedBlockingQueue<>(8);
+    /** 先読み合成/デコード中の返答ID (割り込み破棄対象。-1=なし)。 */
+    private volatile long preparingReplyId = -1;
+    /** 再生中の返答ID (割り込み破棄対象。-1=なし)。 */
+    private volatile long playingReplyId = -1;
     private final Set<String> discardedReplyIds =
             new java.util.LinkedHashSet<>();
     private String lastReplyId = null; // null = 参加直後、最新IDだけ拾う
@@ -138,11 +174,13 @@ final class DiscordVoiceClient {
     private long voiceGeneration = 0;
 
     DiscordVoiceClient(String botToken, String channelIdText, BridgeStore store,
-                       StatusListener statusListener) {
+                       StatusListener statusListener,
+                       TextSynthesizer textSynthesizer) {
         this.botToken = botToken;
         this.channelId = Long.parseUnsignedLong(channelIdText);
         this.store = store;
         this.statusListener = statusListener;
+        this.textSynthesizer = textSynthesizer;
     }
 
     void start() {
@@ -155,6 +193,9 @@ final class DiscordVoiceClient {
         pollerThread = daemonThread("voice-poller", new Runnable() {
             @Override public void run() { pollerLoop(); }
         });
+        prepareThread = daemonThread("voice-prepare", new Runnable() {
+            @Override public void run() { prepareLoop(); }
+        });
         playbackThread = daemonThread("voice-playback", new Runnable() {
             @Override public void run() { playbackLoop(); }
         });
@@ -163,8 +204,11 @@ final class DiscordVoiceClient {
         });
         gatewayThread.start();
         pollerThread.start();
+        prepareThread.start();
         playbackThread.start();
         utteranceThread.start();
+        // text返答の初回合成を待たせないよう先に温める
+        if (textSynthesizer != null) textSynthesizer.warmUp();
     }
 
     void stop() {
@@ -947,6 +991,18 @@ final class DiscordVoiceClient {
         joinedAnnounced = false;
         stopPlayback = true;
         replyQueue.clear();
+        preparedQueue.clear();
+        // 合成中・再生中の返答も破棄対象にする (退出後に合成が
+        // 終わって再参加セッションで再生されるのを防ぐ)
+        synchronized (discardedReplyIds) {
+            if (preparingReplyId >= 0) {
+                discardedReplyIds.add(String.valueOf(preparingReplyId));
+            }
+            if (playingReplyId >= 0) {
+                discardedReplyIds.add(String.valueOf(playingReplyId));
+            }
+            trimDiscardedLocked();
+        }
         lastReplyId = null;
         replyQueueFullLoggedId = null;
         voiceGeneration++; // 進行中の返答ポーリング結果を無効化する
@@ -979,6 +1035,9 @@ final class DiscordVoiceClient {
             payload.put("user_ids", userIds);
             postEvent("joined", Json.stringify(payload), userIds);
         }
+        // 挨拶 (text返答) がすぐ来るので合成エンジンを温め直す
+        // (初期化失敗後の再試行もここで拾う)
+        if (textSynthesizer != null) textSynthesizer.warmUp();
     }
 
     /** Voice 接続が予期せず切れた。stateLock 外から呼ばれる。 */
@@ -1252,6 +1311,21 @@ final class DiscordVoiceClient {
         }
     }
 
+    /** discardedReplyIds のロック保持前提で上限まで古い順に捨てる。 */
+    private void trimDiscardedLocked() {
+        while (discardedReplyIds.size() > 200) {
+            java.util.Iterator<String> it = discardedReplyIds.iterator();
+            it.next();
+            it.remove();
+        }
+    }
+
+    private boolean isDiscarded(long replyId) {
+        synchronized (discardedReplyIds) {
+            return discardedReplyIds.contains(String.valueOf(replyId));
+        }
+    }
+
     private void discardPendingReplies() {
         BridgeStore.Item item;
         int discarded = 0;
@@ -1261,6 +1335,25 @@ final class DiscordVoiceClient {
                     if (discardedReplyIds.add(String.valueOf(item.id))) {
                         discarded++;
                     }
+                }
+                // 先読み合成/デコード済みで未再生の分も破棄する
+                PreparedReply prepared;
+                while ((prepared = preparedQueue.poll()) != null) {
+                    if (discardedReplyIds.add(
+                            String.valueOf(prepared.item.id))) {
+                        discarded++;
+                    }
+                }
+                // 合成中の文も破棄対象にする (合成待ちの打ち切りは
+                // prepareLoop 側が isDiscarded を見て行う)。再生中の
+                // 文は stopPlayback で止まるが、再取得防止に印も付ける。
+                if (preparingReplyId >= 0
+                        && discardedReplyIds.add(
+                                String.valueOf(preparingReplyId))) {
+                    discarded++;
+                }
+                if (playingReplyId >= 0) {
+                    discardedReplyIds.add(String.valueOf(playingReplyId));
                 }
                 // キュー満杯で未取得のまま保留中の返答も破棄対象にする。
                 // ここで印を付けないと、割り込み後にキューが空いた時点で
@@ -1275,12 +1368,7 @@ final class DiscordVoiceClient {
                         }
                     }
                 }
-                while (discardedReplyIds.size() > 200) {
-                    java.util.Iterator<String> it =
-                            discardedReplyIds.iterator();
-                    it.next();
-                    it.remove();
-                }
+                trimDiscardedLocked();
             }
             replyQueueFullLoggedId = null;
         }
@@ -1291,10 +1379,16 @@ final class DiscordVoiceClient {
     }
 
     // ================================================================
-    // 返答再生
+    // 返答の先読み合成/デコードと再生
     // ================================================================
 
-    private void playbackLoop() {
+    /**
+     * 返答をID順に合成 (text) / デコード (音声) して preparedQueue へ。
+     * 単一スレッドなので合成は直列で、再生中の次文を先読みできる
+     * (HAアドオン reply_download_loop と同じ構成)。挨拶・相槌・
+     * 再再生も通常の返答として届くため同じ経路で処理される。
+     */
+    private void prepareLoop() {
         while (running) {
             BridgeStore.Item reply;
             try {
@@ -1303,9 +1397,84 @@ final class DiscordVoiceClient {
                 return;
             }
             if (reply == null) continue;
-            synchronized (discardedReplyIds) {
-                if (discardedReplyIds.contains(String.valueOf(reply.id))) continue;
+            if (isDiscarded(reply.id)) continue;
+            preparingReplyId = reply.id;
+            try {
+                byte[] pcm;
+                if ("text".equals(reply.delivery)) {
+                    pcm = synthesizeTextReply(reply);
+                    if (pcm == null) continue;
+                } else {
+                    byte[] data = readReplyFile(reply);
+                    if (data == null) {
+                        LogStore.add("[discord] 返答音声ファイルが"
+                                + "見つかりません (id=" + reply.id + ")");
+                        continue;
+                    }
+                    pcm = decodeReplyToPcm(reply, data);
+                }
+                if (isDiscarded(reply.id)) continue;
+                // preparedQueue 満杯時は空くまで待つ。待つ間に割り込み・
+                // 退出で破棄されたら積まずに捨てる (順序は保たれる)。
+                PreparedReply prepared = new PreparedReply(reply, pcm);
+                while (running && !isDiscarded(reply.id)) {
+                    if (preparedQueue.offer(prepared, 200,
+                            TimeUnit.MILLISECONDS)) {
+                        break;
+                    }
+                }
+            } catch (InterruptedException e) {
+                return;
+            } catch (Exception e) {
+                // 合成失敗 (古いWebView等) はその文だけ読み飛ばす。
+                // 順序を止めないため再試行はしない (HA版と同じ)。
+                if (!isDiscarded(reply.id)) {
+                    LogStore.add("[discord] 返答の"
+                            + ("text".equals(reply.delivery)
+                                    ? "chibi合成" : "デコード")
+                            + "エラー (id=" + reply.id + "): "
+                            + e.getMessage());
+                }
+            } finally {
+                preparingReplyId = -1;
             }
+        }
+    }
+
+    /** text返答を端末内合成する。読み飛ばす場合は null。 */
+    private byte[] synthesizeTextReply(BridgeStore.Item reply)
+            throws Exception {
+        String text = reply.text == null ? "" : reply.text.trim();
+        if (text.isEmpty()) return null;
+        if (textSynthesizer == null) {
+            LogStore.add("[discord] text返答を受信しましたが端末内TTSが"
+                    + "未設定です。ワーカー reply_delivery=audio に"
+                    + "してください (id=" + reply.id + ")");
+            return null;
+        }
+        final long replyId = reply.id;
+        long startedAt = System.nanoTime();
+        byte[] pcm = textSynthesizer.synthesizePcm48Stereo(text,
+                () -> !running || isDiscarded(replyId));
+        double seconds = (System.nanoTime() - startedAt) / 1_000_000_000.0;
+        // 返答文はログに出さない (文字数と合成時間のみ)
+        LogStore.add("[discord] chibi合成 " + text.length() + "文字 "
+                + String.format(java.util.Locale.US, "%.2f", seconds)
+                + "秒 (id=" + reply.id + ")");
+        return pcm;
+    }
+
+    private void playbackLoop() {
+        while (running) {
+            PreparedReply prepared;
+            try {
+                prepared = preparedQueue.poll(1, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (prepared == null) continue;
+            BridgeStore.Item reply = prepared.item;
+            if (isDiscarded(reply.id)) continue;
             VoiceConn conn;
             synchronized (stateLock) {
                 conn = joinedAnnounced ? voiceConn : null;
@@ -1314,19 +1483,20 @@ final class DiscordVoiceClient {
                 LogStore.add("[discord] VC未接続のため返答再生を省略します");
                 continue;
             }
+            playingReplyId = reply.id;
             try {
-                byte[] data = readReplyFile(reply);
-                if (data == null) {
-                    LogStore.add("[discord] 返答音声ファイルが見つかりません (id="
-                            + reply.id + ")");
-                    continue;
+                if (isDiscarded(reply.id)) continue;
+                synchronized (stateLock) {
+                    // 取得後に退出していたら再生しない
+                    if (!joinedAnnounced || voiceConn != conn) continue;
                 }
-                byte[] pcm = decodeReplyToPcm(reply, data);
                 // 返答文はログに出さない
                 LogStore.add("[discord] 返答を再生します (id=" + reply.id + ")");
-                playPcm(conn, pcm);
+                playPcm(conn, prepared.pcm, reply.id);
             } catch (Exception e) {
                 LogStore.add("[discord] 返答再生エラー: " + e.getMessage());
+            } finally {
+                playingReplyId = -1;
             }
         }
     }
@@ -1387,7 +1557,8 @@ final class DiscordVoiceClient {
                         + reply.filename + ")");
     }
 
-    private void playPcm(VoiceConn conn, byte[] pcm) throws IOException {
+    private void playPcm(VoiceConn conn, byte[] pcm, long replyId)
+            throws IOException {
         OpusCodec.Encoder encoder = new OpusCodec.Encoder();
         playing = true;
         playbackStartedAt = nowSeconds();
@@ -1407,7 +1578,8 @@ final class DiscordVoiceClient {
             long nextFrameAt = System.nanoTime();
             byte[] frame = new byte[PCM_FRAME_BYTES];
             for (int i = 0; i < totalFrames; i++) {
-                if (stopPlayback || !running || conn.isClosed()) {
+                if (stopPlayback || !running || conn.isClosed()
+                        || isDiscarded(replyId)) {
                     barged = bargeTriggered;
                     break;
                 }

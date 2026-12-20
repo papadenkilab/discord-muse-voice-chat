@@ -40,6 +40,10 @@ public class RelayService extends Service {
     public static final String KEY_BRIDGE_TOKEN = "bridge_token";
     public static final String KEY_PORT = "bind_port";
     public static final String KEY_BIND_HOST = "bind_host";
+    /** chibi-tts の声 (mio / yamato、既定 mio)。text返答の合成時に
+     *  毎回読むため、変更は再起動なしで次の文から反映される
+     *  (設定 fingerprint には含めない)。 */
+    public static final String KEY_CHIBI_VOICE = "chibi_voice";
     public static final int DEFAULT_PORT = 8765;
     /** 既定は全IPv4インターフェース (従来互換)。設定で絞れる。 */
     public static final String DEFAULT_BIND_HOST = "0.0.0.0";
@@ -58,6 +62,10 @@ public class RelayService extends Service {
     private BridgeServer server;
     private BridgeStore store;
     private DiscordVoiceClient voiceClient;
+    /** text返答の端末内合成。設定変更再起動では作り直さず保持する
+     *  (WebView初期化を繰り返さない)。破棄は onDestroy のみ。 */
+    private ChibiTtsRuntime chibiRuntime;
+    private volatile String lastChibiVoice = null;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     /** 稼働中設定 (ロールバック用に保持する。ログには出さない)。 */
@@ -176,7 +184,56 @@ public class RelayService extends Service {
     @Override
     public void onDestroy() {
         stopRelay();
+        if (chibiRuntime != null) {
+            chibiRuntime.close();
+            chibiRuntime = null;
+        }
         super.onDestroy();
+    }
+
+    /** 現在の声設定 (不明値は mio)。 */
+    private String chibiVoice() {
+        String voice;
+        try {
+            voice = getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getString(KEY_CHIBI_VOICE, ChibiVoice.DEFAULT_VOICE);
+        } catch (ClassCastException e) {
+            voice = ChibiVoice.DEFAULT_VOICE;
+        }
+        return ChibiVoice.normalize(voice);
+    }
+
+    private synchronized ChibiTtsRuntime chibiRuntime() {
+        if (chibiRuntime == null) {
+            chibiRuntime = new ChibiTtsRuntime(this);
+        }
+        return chibiRuntime;
+    }
+
+    /** DiscordVoiceClient へ渡す text 合成器。 */
+    private DiscordVoiceClient.TextSynthesizer textSynthesizer() {
+        return new DiscordVoiceClient.TextSynthesizer() {
+            @Override public void warmUp() {
+                try {
+                    chibiRuntime().warmUp();
+                } catch (Exception e) {
+                    LogStore.add("[chibi] 初期化開始に失敗しました: " + e);
+                }
+            }
+
+            @Override public byte[] synthesizePcm48Stereo(String text,
+                    java.util.function.BooleanSupplier cancelled)
+                    throws Exception {
+                String voice = chibiVoice();
+                if (!voice.equals(lastChibiVoice)) {
+                    lastChibiVoice = voice;
+                    LogStore.add("[chibi] 声は " + voice + " です");
+                }
+                ChibiTtsRuntime.Result result =
+                        chibiRuntime().speak(text, voice, cancelled);
+                return ChibiVoice.pcm24MonoTo48Stereo(result.pcm);
+            }
+        };
     }
 
     private Config readConfig() {
@@ -322,6 +379,8 @@ public class RelayService extends Service {
         runningBindHost = config.bindHost;
         activeConfig = config;
         acquireLocks();
+        // text返答用に chibi-tts を先に温める (失敗しても音声返答は従来どおり)
+        textSynthesizer().warmUp();
         LogStore.add("[relay] 起動しました (APIサーバー "
                 + config.bindHost + ":" + runningPort + ")");
         if (config.botTokenUnreadable) {
@@ -376,7 +435,7 @@ public class RelayService extends Service {
                             BridgeServer.discordVoiceStatus = status;
                         }
                     }
-                });
+                }, textSynthesizer());
         self[0] = client;
         voiceClient = client;
         client.start();

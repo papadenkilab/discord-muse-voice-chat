@@ -22,6 +22,8 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -50,6 +52,7 @@ public class MainActivity extends Activity {
     private EditText bridgeTokenField;
     private EditText portField;
     private EditText bindHostField;
+    private RadioGroup chibiVoiceGroup;
     /** 保存済みトークンが復号不能だったか。空欄保存で消さないため。 */
     private boolean botTokenUnreadable = false;
     private boolean bridgeTokenUnreadable = false;
@@ -93,10 +96,10 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView notice = new TextView(this);
-        notice.setText("⚠ v0.1.1: Voice Gateway接続修正版 "
-                + "(endpointのパスを保持し404を解消)。"
-                + "対象VCに人がいる間だけ参加します (arm64・Android 10以降)。"
-                + "VC参加と挨拶再生は実機確認済みです。");
+        notice.setText("⚠ v0.1.3 試作: text返答を端末内 chibi-tts で"
+                + "合成して再生します (ワーカー reply_delivery=text 用。"
+                + "音声返答も従来どおり再生できます)。"
+                + "対象VCに人がいる間だけ参加します (arm64・Android 10以降)。");
         notice.setTextColor(Color.rgb(0xB0, 0x5A, 0x00));
         notice.setPadding(0, 16, 0, 16);
         root.addView(notice);
@@ -124,6 +127,20 @@ public class MainActivity extends Activity {
                 "待ち受けアドレス (IPのみ。0.0.0.0=全IF、127.0.0.1=端末内のみ、"
                         + "特定IP指定可)",
                 InputType.TYPE_CLASS_TEXT);
+        TextView chibiVoiceLabel = new TextView(this);
+        chibiVoiceLabel.setText("chibi-ttsの声 (text返答の端末内合成用)");
+        chibiVoiceLabel.setPadding(0, 24, 0, 4);
+        root.addView(chibiVoiceLabel);
+        chibiVoiceGroup = new RadioGroup(this);
+        chibiVoiceGroup.setOrientation(LinearLayout.HORIZONTAL);
+        for (String voice : ChibiVoice.VOICES) {
+            RadioButton button = new RadioButton(this);
+            button.setId(View.generateViewId());
+            button.setText(voice);
+            button.setTag(voice);
+            chibiVoiceGroup.addView(button);
+        }
+        root.addView(chibiVoiceGroup);
         // トークン欄は画面回転等の instance state へ保存しない
         botTokenField.setSaveEnabled(false);
         bridgeTokenField.setSaveEnabled(false);
@@ -295,6 +312,18 @@ public class MainActivity extends Activity {
         } catch (ClassCastException ignored) { }
         bindHostField.setText(bindHost == null || bindHost.trim().isEmpty()
                 ? RelayService.DEFAULT_BIND_HOST : bindHost);
+        String chibiVoice;
+        try {
+            chibiVoice = prefs.getString(RelayService.KEY_CHIBI_VOICE,
+                    ChibiVoice.DEFAULT_VOICE);
+        } catch (ClassCastException e) {
+            chibiVoice = ChibiVoice.DEFAULT_VOICE;
+        }
+        chibiVoice = ChibiVoice.normalize(chibiVoice);
+        for (int i = 0; i < chibiVoiceGroup.getChildCount(); i++) {
+            RadioButton button = (RadioButton) chibiVoiceGroup.getChildAt(i);
+            button.setChecked(chibiVoice.equals(button.getTag()));
+        }
         if (bot.unreadable || bridge.unreadable) {
             toast("保存済みトークンを復号できません。再入力してください"
                     + " (保存データは消していません)");
@@ -383,7 +412,15 @@ public class MainActivity extends Activity {
             }
             editor.remove(RelayService.KEY_BRIDGE_TOKEN);
         }
+        String chibiVoice = ChibiVoice.DEFAULT_VOICE;
+        int checkedId = chibiVoiceGroup.getCheckedRadioButtonId();
+        if (checkedId != -1) {
+            Object tag = findViewById(checkedId).getTag();
+            if (tag instanceof String) chibiVoice = (String) tag;
+        }
         boolean ok = editor
+                .putString(RelayService.KEY_CHIBI_VOICE,
+                        ChibiVoice.normalize(chibiVoice))
                 .putString(RelayService.KEY_VC_ID, vcId)
                 .putInt(RelayService.KEY_PORT, port)
                 .putString(RelayService.KEY_BIND_HOST, bindHost)

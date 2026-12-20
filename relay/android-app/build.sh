@@ -80,10 +80,16 @@ mkdir -p "$BUILD/classes" "$BUILD/dex" dist
 
 echo "リソースをコンパイル..."
 "$BT/aapt2" compile --dir res -o "$BUILD/res.zip"
+# assets/ (chibi-tts モデル・WASM 約11MB) があれば同梱する
+ASSETS_ARGS=()
+if [ -d assets ]; then
+  ASSETS_ARGS=(-A assets)
+fi
 "$BT/aapt2" link -o "$BUILD/app-unsigned.apk" \
   -I "$ANDROID_JAR" \
   --manifest AndroidManifest.xml \
   --min-sdk-version 26 --target-sdk-version 34 \
+  "${ASSETS_ARGS[@]}" \
   "$BUILD/res.zip"
 
 echo "Javaをコンパイル..."

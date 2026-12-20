@@ -14,3 +14,6 @@ __pycache__/
 .android-sdk/
 build/
 dist/
+# Android同梱chibi WASMは配布物として管理する (上の dist/ の例外)
+!android-app/assets/chibi/dist/
+!android-app/assets/chibi/dist/**

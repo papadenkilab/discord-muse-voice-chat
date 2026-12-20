@@ -29,3 +29,9 @@ muse_queue/
 !.env.example
 out/
 .hybrid_worker.py.lock
+
+# Android同梱chibiモデルは配布物として管理する (上の models/ の例外)
+!relay/android-app/assets/chibi/models/
+!relay/android-app/assets/chibi/models/**
+!relay/android-app/assets/chibi/dist/
+!relay/android-app/assets/chibi/dist/**

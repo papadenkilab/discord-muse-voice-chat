@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- バージョンは APK を作るたびに必ず上げること (versionCode と versionName 両方)。
-     v0.1.2 / versionCode 3（発話opus圧縮）。 -->
+     v0.1.3 / versionCode 4（text返答の端末内chibi-tts合成。試作・未リリース）。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.papadenkilab.discordmusevoice"
-    android:versionCode="3"
-    android:versionName="0.1.2">
+    android:versionCode="4"
+    android:versionName="0.1.3">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

@@ -1,4 +1,4 @@
-# Discord Muse Voice Androidアプリ v0.1.2
+# Discord Muse Voice Androidアプリ v0.1.3（試作・未リリース）
 
 Android端末単体で Discord ボイスチャンネルに参加し、発話・返答・
 入退室イベントを voice_bridge 互換APIで中継する常駐アプリ。
@@ -9,11 +9,13 @@ Android端末単体で Discord ボイスチャンネルに参加し、発話・�
 
 **実機確認済み範囲**（2026-12-20）: Pixel 8a＋Tailscale経由で、VC参加・挨拶・復唱・Muse返答まで通しで確認済みです（v0.1.1）。
 
+v0.1.3（試作・未リリース、実機確認待ち）: text返答（`delivery=text`、fileなし）の受け付けと、端末内 chibi-tts 合成を追加。ワーカー `reply_delivery: "text"` にすると、ワーカーは返答文だけを投稿し、このアプリが不可視WebView上の chibi-runtime 0.2.0 WASM（HAアドオン0.1.4と同一バージョン・同一モデル、Apache-2.0、`assets/chibi/NOTICE.md` 参照）で文ごとに直列合成して再生します。ワーカー側の合成・opus変換・音声転送が不要になります。挨拶・相槌・再再生も text 投稿されるため同じ経路で再生され、音声返答（opus/wav）との混在もID順に再生されます。声は設定画面で mio（既定）/ yamato を選べ、変更は次の文から反映されます。合成は再生と並行する先読みスレッドで直列に行い、割り込み発話では再生停止に加えて合成待ち・先読み済み返答も破棄します。初期化はサービス開始時とVC参加時に先行し、古いWebView等で初期化に失敗した場合はログを出してその文を読み飛ばします（アプリは落としません。ワーカーを `reply_delivery: "audio"` に戻せば従来どおり）。モデル・WASM同梱でAPKは約1.0MB→約11.4MB（11,356,697 bytes、約10.3MB増）。arm64-v8a専用（libdave）、minSdk 26 / targetSdk 34（VC参加は従来どおりAndroid 10/API 29以降、chibi合成はWASM SIMD対応WebViewが必要）。リリース署名は v0.1.2 と同一鍵で上書き更新できます。
+
 v0.1.2: 発話音声をopus 24kbps（Ogg）に圧縮して登録するよう変更（wavの約1/10、実測3.6〜13KB）。MediaCodecでエンコードし、失敗時はwavへフォールバックします。ワーカー側もopus対応が必要です。Pixel 8aで受信・文字起こしまで確認済みです（2026-12-20）。端末によってはMediaCodecのcsd-0がAndroid独自のAOPUSHDR形式で、そのままOggへ入れるとffmpegで開けないため、csd-0から素のOpusHeadを取り出してから詰めます。ワーカー側にも同じ正規化が入っているので、旧アプリからの発話も受けられます。
 
 v0.1.1: Voice Gatewayのendpointパス（チャンネルID）を保持するよう修正し、接続時404を解消。ログの保存・共有ボタン追加、画面復帰時にトークン表示を自動で隠すようにしました。
 
-成果物: `dist/discord-muse-voice-v0.1.2.apk`
+成果物: `dist/discord-muse-voice-v0.1.3.apk`（試作）
 (リリース署名、minSdk 26 / targetSdk 34)
 
 ## v0.1（初版）
@@ -277,8 +279,10 @@ v0.1.1: Voice Gatewayのendpointパス（チャンネルID）を保持するよ�
 
 ## 使い方
 
-1. `dist/discord-muse-voice-v0.1.1.apk` を端末へ入れる
-   (`adb install -r` 等)。旧版からの上書き更新可 (同じdebug鍵)。
+1. `dist/discord-muse-voice-v0.1.3.apk` を端末へ入れる
+   (`adb install -r` 等)。v0.1.2からの上書き更新可 (同じリリース鍵)。
+   text返答を使う場合はワーカー側を `reply_delivery: "text"` にする
+   (戻す場合は `"audio"`)。
 2. アプリで Botトークン / 対象VC ID / bridge_token (16文字以上、
    生成ボタンあり) / ポート / 待ち受けアドレスを設定して保存する。
    待ち受けアドレスは既定 `0.0.0.0` (全IPv4)。ワーカーが同一端末
@@ -316,7 +320,10 @@ joined イベントの payload には `names` と `user_ids` が入る
 (公開項目のトップレベルにも `user_ids`)。utterance / reply / event は
 `client_id` または `idempotency_key` フィールド / `Idempotency-Key`
 ヘッダーで冪等化できる (同じキーの再送は既存項目を返し二重登録しない)。
-不正な `after` / `wait` は400。
+reply は `delivery=text`（fileなし、空文は400）も受け付け、一覧には
+`delivery`（`text` / `audio`）が出ます（HA統合0.1.2と同一契約。
+text返答の `filename` は null、`content_type` は `text/plain` で、
+音声ファイル取得は404）。不正な `after` / `wait` は400。
 `latest_id` は種別ごとの高水位で、空でも `0` へ巻き戻らない。
 
 ## ビルドとテスト
@@ -341,7 +348,7 @@ joined イベントの payload には `names` と `user_ids` が入る
 ```bash
 # 音声まわり純Java部分
 javac -encoding UTF-8 -d /tmp/vt \
-  src/io/github/papadenkilab/discordmusevoice/{Json,WsClient,VoiceIp,XChaCha20Poly1305,TransportCrypto,Vad,ReplyAudio,Rtp,PcmNormalize,RtpReplay,LogStore}.java \
+  src/io/github/papadenkilab/discordmusevoice/{Json,WsClient,VoiceIp,XChaCha20Poly1305,TransportCrypto,Vad,ReplyAudio,Rtp,PcmNormalize,RtpReplay,LogStore,OggOpusMuxer,ChibiVoice}.java \
   tests/stubs/android/util/Log.java tests/VoiceUnitTest.java
 java -cp /tmp/vt io.github.papadenkilab.discordmusevoice.VoiceUnitTest
 
@@ -377,6 +384,8 @@ src/io/github/papadenkilab/discordmusevoice/
   OpusCodec.java        MediaCodec Opus (MediaFormat判別で正規化)
   PcmNormalize.java     PCM正規化 (純Java)
   ReplyAudio.java       返答wav/Ogg Opusデコード補助 (妥当性検証)
+  ChibiTtsRuntime.java  text返答の端末内合成 (不可視WebView + WASM)
+  ChibiVoice.java       chibi声設定・PCM変換 (純Java)
   Vad.java              エネルギーVAD
   WsClient.java         RFC6455 WebSocketクライアント (接続全体期限)
   VoiceIp.java          Voice READY送信先の公開IP検証 (純Java)
@@ -385,6 +394,7 @@ src/io/github/papadenkilab/discordmusevoice/
   LogStore.java         画面用ログ (ID/IP伏せ字)
 src/moe/kyokobot/libdave/  libdave-jvm vendoring (Apache-2.0)
 libs/arm64-v8a/         libdave-jvm.so (入手元は同フォルダREADME)
+assets/chibi/           chibi-runtime 0.2.0 WASM + 公式モデル (Apache-2.0、NOTICE.md)
 tests/                  デスクトップ単体テスト (APK外)
 dist/                   成果物APK
 ```

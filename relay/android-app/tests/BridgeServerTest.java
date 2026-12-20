@@ -53,7 +53,7 @@ public class BridgeServerTest {
         // health OK (/api あり・なし両方)
         r = req("GET", "/api/voice_bridge/health", TOKEN, null, null);
         check("health ok", r.status == 200 && r.body.contains("\"status\":\"ok\""));
-        check("health version 0.1.1", r.body.contains("\"version\":\"1.6\""));
+        check("health version 0.1.3", r.body.contains("\"version\":\"0.1.3\""));
         check("health marks discord_voice not_started",
                 r.body.contains("\"discord_voice\":\"not_started\""));
         r = req("GET", "/voice_bridge/health", TOKEN, null, null);
@@ -250,6 +250,54 @@ public class BridgeServerTest {
         r = req("POST", "/api/voice_bridge/reply", TOKEN,
                 "multipart/form-data; boundary=" + boundary, mp);
         check("non-audio reply rejected", r.status == 400);
+
+        // text返答 (delivery=text、fileなし): 端末内chibi合成用
+        mp = multipartFields(boundary, new String[][]{
+                {"text", "テキスト返答です。"}, {"in_reply_to", uttId},
+                {"delivery", "text"}, {"idempotency_key", "hybrid-text-1"}});
+        r = reqIdem("POST", "/api/voice_bridge/reply", TOKEN,
+                "multipart/form-data; boundary=" + boundary, mp,
+                "hybrid-text-1");
+        check("text reply post ok", r.status == 200
+                && r.body.contains("\"delivery\":\"text\"")
+                && r.body.contains("\"filename\":null")
+                && r.body.contains("\"content_type\":\"text/plain\""));
+        String textReplyId = extractId(r.body);
+        // 同じ冪等キーの再送は重複保存しない
+        r = reqIdem("POST", "/api/voice_bridge/reply", TOKEN,
+                "multipart/form-data; boundary=" + boundary, mp,
+                "hybrid-text-1");
+        check("text reply idempotency deduped",
+                r.status == 200 && extractId(r.body).equals(textReplyId));
+        // 一覧に delivery=text で出る。音声返答は delivery=audio
+        r = req("GET", "/api/voice_bridge/replies?after=0", TOKEN, null, null);
+        check("text reply listed with delivery text",
+                r.body.contains("\"delivery\":\"text\"")
+                        && r.body.contains("テキスト返答です。"));
+        check("audio reply listed with delivery audio",
+                r.body.contains("\"delivery\":\"audio\""));
+        // text返答の音声ファイル取得は404
+        fr = reqBytes("GET", "/api/voice_bridge/reply/" + textReplyId,
+                TOKEN, null, null);
+        check("text reply file is 404", fr.status == 404);
+        // 空文のtext返答は400 (ワーカーがaudioへフォールバックできる)
+        mp = multipartFields(boundary, new String[][]{
+                {"text", "  "}, {"delivery", "text"}});
+        r = req("POST", "/api/voice_bridge/reply", TOKEN,
+                "multipart/form-data; boundary=" + boundary, mp);
+        check("empty text reply rejected", r.status == 400);
+        // deliveryなし・fileなしは従来どおり400
+        mp = multipartFields(boundary, new String[][]{{"text", "x"}});
+        r = req("POST", "/api/voice_bridge/reply", TOKEN,
+                "multipart/form-data; boundary=" + boundary, mp);
+        check("reply without file or delivery rejected", r.status == 400);
+        // delivery=text でも file があれば音声返答として扱う (HA統合と同一)
+        mp = multipart(boundary, "reply.ogg", opus,
+                new String[][]{{"text", "音声優先"}, {"delivery", "text"}});
+        r = req("POST", "/api/voice_bridge/reply", TOKEN,
+                "multipart/form-data; boundary=" + boundary, mp);
+        check("delivery text with file is audio reply", r.status == 200
+                && r.body.contains("\"delivery\":\"audio\""));
 
         // event 投稿と payload (type が payload から除かれる)
         r = req("POST", "/api/voice_bridge/event", TOKEN, "application/json",
@@ -784,6 +832,69 @@ public class BridgeServerTest {
         check("limited ip history survives ip flood",
                 limiter2.isLimited("10.9.9.9", now + 200));
 
+        // text返答ストア: 保存・順序・冪等・公開JSON (HA統合と同一契約)
+        File dirText = Files.createTempDirectory("vrtext").toFile();
+        BridgeStore textStore = new BridgeStore(dirText);
+        BridgeStore.Item audio1 = textStore.addReply(makeWav(), "音声1",
+                null, "reply.wav", null, "hybrid-audio-1");
+        BridgeStore.Item text1 = textStore.addReplyText("  文1です。  ",
+                String.valueOf(audio1.id), null, "hybrid-text-s1");
+        BridgeStore.Item audio2 = textStore.addReply(makeWav(), "音声2",
+                null, "reply.wav", null, "hybrid-audio-2");
+        BridgeStore.Item text2 = textStore.addReplyText("文2です。",
+                null, null, "hybrid-text-s2");
+        check("text reply stored trimmed, no file",
+                "文1です。".equals(text1.text)
+                        && text1.filename == null
+                        && "text".equals(text1.delivery)
+                        && "text/plain".equals(text1.contentType));
+        java.util.List<BridgeStore.Item> mixed =
+                textStore.listAfter("replies", "0").items;
+        check("mixed audio/text replies listed in id order",
+                mixed.size() == 4
+                        && mixed.get(0).id == audio1.id
+                        && mixed.get(1).id == text1.id
+                        && mixed.get(2).id == audio2.id
+                        && mixed.get(3).id == text2.id);
+        String textJson = BridgeStore.publicJson("replies", text1);
+        check("text reply public json",
+                textJson.contains("\"delivery\":\"text\"")
+                        && textJson.contains("\"filename\":null")
+                        && textJson.contains("\"content_type\":\"text/plain\"")
+                        && textJson.contains("\"text\":\"文1です。\"")
+                        && !textJson.contains("idempotency_key"));
+        String audioJson = BridgeStore.publicJson("replies", audio1);
+        check("audio reply public json has delivery audio",
+                audioJson.contains("\"delivery\":\"audio\"")
+                        && audioJson.contains("\"filename\":\""
+                                + audio1.filename + "\""));
+        check("text reply fileInfo is null",
+                textStore.fileInfo("replies", String.valueOf(text1.id))
+                        == null);
+        BridgeStore.Item textDup = textStore.addReplyText("文1です。",
+                null, null, "hybrid-text-s1");
+        check("text reply idempotency deduped",
+                textDup.id == text1.id
+                        && textStore.listAfter("replies", "0").items.size()
+                                == 4);
+        boolean emptyRejected = false;
+        try {
+            textStore.addReplyText("   ", null, null, null);
+        } catch (BridgeStore.StorageException e) {
+            emptyRejected = true;
+        }
+        check("empty text reply rejected in store", emptyRejected);
+        StringBuilder longText = new StringBuilder();
+        for (int i = 0; i < BridgeStore.MAX_TEXT_CHARS + 100; i++) {
+            longText.append('あ');
+        }
+        BridgeStore.Item capped = textStore.addReplyText(
+                longText.toString(), null, null, null);
+        check("text reply capped at MAX_TEXT_CHARS",
+                capped.text.length() == BridgeStore.MAX_TEXT_CHARS);
+        check("text replies counted",
+                textStore.counts().get("replies") == 5);
+
         // 待ち受けアドレス検証 (IPリテラルのみ)
         check("bind host wildcard ok",
                 BridgeServer.isValidBindHost("0.0.0.0"));
@@ -891,6 +1002,23 @@ public class BridgeServerTest {
         out.write(file);
         out.write("\r\n".getBytes(StandardCharsets.UTF_8));
         out.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        return out.toByteArray();
+    }
+
+    /** fileパートなし multipart (text返答用)。 */
+    static byte[] multipartFields(String boundary, String[][] fields)
+            throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (String[] f : fields) {
+            out.write(("--" + boundary + "\r\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            out.write(("Content-Disposition: form-data; name=\""
+                    + f[0] + "\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            out.write(f[1].getBytes(StandardCharsets.UTF_8));
+            out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+        }
+        out.write(("--" + boundary + "--\r\n")
+                .getBytes(StandardCharsets.UTF_8));
         return out.toByteArray();
     }
 

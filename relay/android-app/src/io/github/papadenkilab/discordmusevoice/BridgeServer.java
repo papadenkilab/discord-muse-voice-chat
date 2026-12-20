@@ -40,7 +40,7 @@ import java.util.regex.Pattern;
  * chunked の両方を受け付ける。
  */
 public class BridgeServer {
-    public static final String VERSION = "0.1.1";
+    public static final String VERSION = "0.1.3";
     /** bridge_token の最小長 (ワーカー / Python版 relay と同一)。 */
     public static final int MIN_BRIDGE_TOKEN_LENGTH = 16;
     /** bridge_token の最大長 (Android側の入力上限)。 */
@@ -949,7 +949,7 @@ public class BridgeServer {
         try {
             if ("/voice_bridge/utterance".equals(req.path)) {
                 Multipart mp = parseMultipart(req.body,
-                        req.headers.getOrDefault("content-type", ""));
+                        req.headers.getOrDefault("content-type", ""), false);
                 double seconds = 0;
                 try {
                     seconds = Double.parseDouble(mp.fields.getOrDefault("seconds", "0"));
@@ -973,20 +973,42 @@ public class BridgeServer {
                         + ",\"content_type\":"
                         + BridgeStore.jsonString(item.contentType) + "}");
             } else if ("/voice_bridge/reply".equals(req.path)) {
+                // delivery=text は file なし (端末内 chibi 合成用)。
+                // それ以外は従来どおり file 必須。HA統合 0.1.2 と同一契約で、
+                // text を受け付けられない旧版ではワーカーが audio へ
+                // フォールバックする。
                 Multipart mp = parseMultipart(req.body,
-                        req.headers.getOrDefault("content-type", ""));
+                        req.headers.getOrDefault("content-type", ""), true);
                 String inReplyTo = mp.fields.get("in_reply_to");
                 if (inReplyTo != null && inReplyTo.isEmpty()) inReplyTo = null;
-                BridgeStore.Item item = store.addReply(
-                        mp.fileBytes, mp.fields.getOrDefault("text", ""),
-                        inReplyTo, mp.filename, mp.fields.get("client_id"),
-                        idempotencyKey(req, mp.fields.get("idempotency_key")));
+                String key = idempotencyKey(req,
+                        mp.fields.get("idempotency_key"));
+                BridgeStore.Item item;
+                if ("text".equals(mp.fields.get("delivery"))
+                        && mp.fileBytes.length == 0) {
+                    item = store.addReplyText(
+                            mp.fields.getOrDefault("text", ""), inReplyTo,
+                            mp.fields.get("client_id"), key);
+                } else if (mp.fileBytes.length == 0) {
+                    error(req, out, 400, "missing file field");
+                    return;
+                } else {
+                    item = store.addReply(
+                            mp.fileBytes, mp.fields.getOrDefault("text", ""),
+                            inReplyTo, mp.filename, mp.fields.get("client_id"),
+                            key);
+                }
                 json(req, out, 200, "{\"id\":"
                         + BridgeStore.jsonString(String.valueOf(item.id))
                         + ",\"created_at\":" + BridgeStore.jsonString(item.createdAt)
-                        + ",\"filename\":" + BridgeStore.jsonString(item.filename)
+                        + ",\"filename\":" + (item.filename == null
+                                ? "null"
+                                : BridgeStore.jsonString(item.filename))
                         + ",\"content_type\":"
-                        + BridgeStore.jsonString(item.contentType) + "}");
+                        + BridgeStore.jsonString(item.contentType)
+                        + ",\"delivery\":" + BridgeStore.jsonString(
+                                "text".equals(item.delivery)
+                                        ? "text" : "audio") + "}");
             } else if ("/voice_bridge/event".equals(req.path)) {
                 // 本文長は読み取り時点で MAX_EVENT_BODY_BYTES 以下に
                 // 絞られている (maxBodyBytesFor)。ここでは再判定しない。
@@ -1053,7 +1075,8 @@ public class BridgeServer {
     private static final Pattern FILENAME_PATTERN =
             Pattern.compile("filename=\"([^\"]*)\"");
 
-    static Multipart parseMultipart(byte[] body, String contentType)
+    static Multipart parseMultipart(byte[] body, String contentType,
+                                    boolean allowMissingFile)
             throws BridgeStore.StorageException {
         Matcher bm = BOUNDARY_PATTERN.matcher(contentType == null ? "" : contentType);
         if (!bm.find()) {
@@ -1095,7 +1118,8 @@ public class BridgeServer {
             if (idx < 0) break;
             pos = idx + crlfDelimiter.length;
         }
-        if (!mp.fileSeen || mp.fileBytes.length == 0) {
+        if (!allowMissingFile
+                && (!mp.fileSeen || mp.fileBytes.length == 0)) {
             throw new BridgeStore.StorageException("missing file field");
         }
         return mp;

@@ -57,6 +57,18 @@ Java sources: the Java code under moe.kyokobot is a vendoring of
 Unverified: the licenses of the official libdave itself and of
   statically linked components in the .so have not been confirmed.
 
+chibi-tts / chibi-yomi / chibi-runtime (Android app, bundled)
+---------------------------------------------------------------
+Work: chibi-runtime 0.2.0 JavaScript/WebAssembly builds and the
+chibi-tts / chibi-yomi int4 models, bundled in the Android relay app
+under relay/android-app/assets/chibi/ (see NOTICE.md there for file
+hashes and pinned revisions).
+Obtained from: npm chibi-runtime@0.2.0 and the official Hugging Face
+model repositories simulacra-inc/chibi-tts and simulacra-inc/chibi-yomi.
+License: Apache License 2.0; license texts are included at
+relay/android-app/assets/chibi/LICENSE.chibi-runtime,
+LICENSE.chibi-tts and LICENSE.chibi-yomi.
+
 Components fetched at runtime (not bundled)
 -------------------------------------------
 
