@@ -38,3 +38,24 @@ configuration:
   log_level:
     name: Log level
     description: quiet (warnings/errors and join/leave only) / normal (default, key events and timings, library INFO suppressed) / verbose (library INFO and detailed diagnostics). Transcript content is controlled separately by debug_log_content.
+  duplex_mode:
+    name: Duplex prototype mode
+    description: duck (default, short speech during playback ducks volume as backchannel, longer speech barges in) / off (stop immediately as before).
+  duck_volume:
+    name: Duck volume
+    description: Playback volume ratio while possible backchannel speech is heard (default 0.3).
+  barge_in_seconds:
+    name: Barge-in seconds
+    description: Voiced seconds during playback that confirm a barge-in (default 0.8).
+  echo_guard_factor:
+    name: Echo guard factor
+    description: Multiplier raising the detection threshold during playback for speaker setups (default 1.25).
+  echo_grace_seconds:
+    name: Echo grace seconds
+    description: Seconds after playback start with no judgement (default 0.3).
+  filler_enabled:
+    name: Filler playback
+    description: Play a pre-synthesized filler when the reply wait is long (default off).
+  filler_delay_seconds:
+    name: Filler delay
+    description: Seconds after utterance post before filler plays if no reply started (default 2.5).

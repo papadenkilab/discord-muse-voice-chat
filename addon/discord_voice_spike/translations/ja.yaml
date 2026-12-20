@@ -38,3 +38,24 @@ configuration:
   log_level:
     name: ログ量
     description: quiet（警告・エラーと参加/退出のみ）/ normal（既定、主要イベントと計測。ライブラリのINFOは抑制）/ verbose（ライブラリINFOと詳細診断も出す）。文字起こし内容は debug_log_content が別に制御します。
+  duplex_mode:
+    name: duplex試作モード
+    description: duck（既定、再生中の短い発話は相槌として音量を下げ、長ければ割り込み）/ off（従来どおり即停止）。
+  duck_volume:
+    name: 相槌時の再生音量
+    description: 相槌かもしれない発話の間に下げる再生音量の割合（既定0.3）。
+  barge_in_seconds:
+    name: 割り込み確定秒数
+    description: 再生中にこの秒数有声が続いたら割り込みとして再生を止めます（既定0.8）。
+  echo_guard_factor:
+    name: エコーガード倍率
+    description: スピーカー前提で再生中の判定閾値を上げる倍率（既定1.25）。
+  echo_grace_seconds:
+    name: エコー無効化窓
+    description: 再生開始直後に判定しない秒数（既定0.3）。
+  filler_enabled:
+    name: フィラー再生
+    description: 返答待ちが長いときに事前合成した相槌を再生します（既定OFF）。
+  filler_delay_seconds:
+    name: フィラー遅延
+    description: 発話送信からこの秒数返答再生が始まらなければフィラーを出します（既定2.5）。

@@ -40,6 +40,7 @@ import time
 from pathlib import Path
 
 import dave_patch
+import duplex
 import loglevel
 import stt
 from loglevel import emit
@@ -379,6 +380,11 @@ class FfmpegPcmReader:
         self._lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._closed = False
+        # duplex試作: 相槌duck用の再生音量 (1.0=通常)。read側で適用
+        self.volume = 1.0
+
+    def set_volume(self, volume: float) -> None:
+        self.volume = max(0.0, min(1.0, float(volume)))
 
     def read(self) -> bytes:
         """20ms分のPCMを返す。終端では b""、不足分は無音で埋める。"""
@@ -403,7 +409,7 @@ class FfmpegPcmReader:
                 return b""
             if len(data) < PCM_FRAME_BYTES:
                 data += b"\x00" * (PCM_FRAME_BYTES - len(data))
-            return data
+            return duplex.scale_pcm_volume(data, self.volume)
 
     def is_opus(self) -> bool:
         return False
@@ -564,6 +570,25 @@ class Config:
         self.barge_in_enabled = os.environ.get(
             "BARGE_IN_ENABLED", ""
         ).strip().lower() not in ("0", "false", "no", "off")
+        # duplex試作 (ローカル): 再生中の発話を相槌duck/割り込みcancelに
+        # 段階判定する。off で従来どおり即停止。試作のため既定 duck
+        self.duplex_mode = (
+            os.environ.get("DUPLEX_MODE", "duck").strip().lower() or "duck"
+        )
+        if self.duplex_mode not in ("off", "duck"):
+            self.duplex_mode = "duck"
+        def _env_float(name, default):
+            try:
+                return float(os.environ.get(name, "") or default)
+            except ValueError:
+                return default
+        self.duck_volume = min(1.0, max(0.0, _env_float("DUCK_VOLUME", 0.3)))
+        self.barge_in_seconds = max(0.1, _env_float("BARGE_IN_SECONDS", 0.8))
+        self.echo_guard_factor = max(1.0, _env_float("ECHO_GUARD_FACTOR", 1.25))
+        self.echo_grace_seconds = max(0.0, _env_float("ECHO_GRACE_SECONDS", 0.3))
+        # 相槌フィラー事前合成キャッシュ (既定OFF、opt-in)
+        self.filler_enabled = env_flag("FILLER_ENABLED")
+        self.filler_delay_seconds = max(0.0, _env_float("FILLER_DELAY_SECONDS", 2.5))
         # 発話判定: silero (既定、学習済みモデル) / energy (従来の音量閾値)
         self.vad_engine = (
             os.environ.get("VAD_ENGINE", "silero").strip().lower() or "silero"
@@ -642,6 +667,15 @@ class VoiceBot:
         self.playing = False
         self._playback_started_at: float | None = None
         self._barge_triggered = False
+        # duplex試作: 反射判定・現在再生ソース・聞かれた分・フィラー
+        self._reflex_judges: dict[int, duplex.ReflexJudge] = {}
+        self._current_source = None
+        self._ducked_by: int | None = None
+        self._heard = duplex.HeardTracker()
+        self._filler_cache: list[Path] = []
+        self._filler_cycle = itertools.cycle(range(3))
+        self._awaiting_reply_since: float | None = None
+        self._last_reply_played_at: float = 0.0
         # 割り込みで破棄した返答 (遅れて届く同系統の返答も再生しない)
         self._current_reply: dict | None = None
         self._discarded_reply_ids = BoundedSet()
@@ -827,6 +861,7 @@ class VoiceBot:
     def _drop_speaker(self, uid: int) -> None:
         self.segmenters.pop(uid, None)
         self.barge_detectors.pop(uid, None)
+        self._reflex_judges.pop(uid, None)
         self._voiced_fns.pop(uid, None)
         self.names.pop(uid, None)
 
@@ -863,6 +898,26 @@ class VoiceBot:
             self.barge_detectors[uid] = detector
         return detector
 
+    def _reflex_judge(self, uid: int) -> duplex.ReflexJudge | None:
+        judge = self._reflex_judges.get(uid)
+        if judge is None:
+            if len(self._reflex_judges) >= MAX_SPEAKERS:
+                return None
+            judge = duplex.ReflexJudge(
+                echo_guard_factor=self.cfg.echo_guard_factor,
+                grace=self.cfg.echo_grace_seconds,
+                cancel_seconds=self.cfg.barge_in_seconds,
+                voiced_fn=self._make_voiced_fn(uid),
+            )
+            self._reflex_judges[uid] = judge
+        return judge
+
+    def _set_playback_volume(self, volume: float) -> None:
+        source = self._current_source
+        setter = getattr(source, "set_volume", None)
+        if callable(setter):
+            setter(volume)
+
     # -- 受信 (voice-recv のワーカースレッドから呼ばれる) --
     def on_pcm(self, user, pcm: bytes) -> None:
         # 受信スレッドで例外を漏らさない (漏れると聞き取りが止まる)
@@ -891,12 +946,44 @@ class VoiceBot:
                 self.names.pop(next(iter(self.names)), None)
             self.names[uid] = display_name_of(user)
             if self.playing and not self._barge_triggered:
-                detector = self._barge_detector(uid)
-                if detector is not None and detector.feed(
-                    pcm, now, self._playback_started_at or now
-                ):
-                    self._barge_triggered = True
-                    trigger = True
+                if self.cfg.duplex_mode == "duck":
+                    judge = self._reflex_judge(uid)
+                    action = judge.feed(
+                        pcm, now, self._playback_started_at or now
+                    ) if judge is not None else None
+                    if action == "duck":
+                        self._ducked_by = uid
+                        self._set_playback_volume(self.cfg.duck_volume)
+                        emit("normal",
+                            "[voice-bot] duplex: 相槌かもしれないため"
+                            f"再生音量を{int(self.cfg.duck_volume * 100)}%"
+                            "へ下げました (duck)",
+                            flush=True)
+                    elif action == "restore":
+                        if self._ducked_by == uid:
+                            self._ducked_by = None
+                            self._set_playback_volume(1.0)
+                        # 相槌は発話として送らない
+                        seg.reset()
+                        emit("normal",
+                            "[voice-bot] duplex: 短い発話のため相槌と"
+                            "判定し音量を戻しました (restore)",
+                            flush=True)
+                    elif action == "cancel":
+                        self._barge_triggered = True
+                        trigger = True
+                    elif action == "echo":
+                        emit("verbose",
+                            "[voice-bot] duplex: 再生開始直後の音を"
+                            "エコー疑いとして無視しました (echo guard)",
+                            flush=True)
+                else:
+                    detector = self._barge_detector(uid)
+                    if detector is not None and detector.feed(
+                        pcm, now, self._playback_started_at or now
+                    ):
+                        self._barge_triggered = True
+                        trigger = True
             # 再生中も区切りに流し込む。割り込みが確定すれば発話の頭から
             # そのまま処理でき、確定しなければ再生終了時に捨てる (エコー対策)
             utterance = seg.feed(pcm, now)
@@ -1027,6 +1114,12 @@ class VoiceBot:
     def _handle_barge_in(self, uid: int) -> None:
         if not self.playing:
             return
+        if self.cfg.mode == "hybrid":
+            # 聞かれた分を報告してから破棄する (current_reply が必要)
+            try:
+                asyncio.get_running_loop().create_task(self.report_heard())
+            except RuntimeError:
+                pass
         discarded = self.discard_pending_replies()
         if discarded:
             emit("normal",
@@ -1050,9 +1143,26 @@ class VoiceBot:
         while True:
             await asyncio.sleep(0.05)
             try:
-                if self.playing and not self._barge_triggered:
-                    continue
                 now = time.monotonic()
+                if self.playing and not self._barge_triggered:
+                    # duplex: パケット停止でも相槌restoreを判定する
+                    if self.cfg.duplex_mode == "duck":
+                        with self._audio_lock:
+                            for uid, judge in list(
+                                    self._reflex_judges.items()):
+                                if judge.poll(now) == "restore":
+                                    if self._ducked_by == uid:
+                                        self._ducked_by = None
+                                        self._set_playback_volume(1.0)
+                                    seg = self.segmenters.get(uid)
+                                    if seg is not None:
+                                        seg.reset()
+                                    emit("normal",
+                                        "[voice-bot] duplex: 短い発話の"
+                                        "ため相槌と判定し音量を戻しました"
+                                        " (restore)",
+                                        flush=True)
+                    continue
                 ready: list[tuple[int, bytes]] = []
                 with self._audio_lock:
                     for uid, seg in list(self.segmenters.items()):
@@ -1241,6 +1351,10 @@ class VoiceBot:
     def _note_utterance_posted(self, utterance_id) -> None:
         if utterance_id is not None:
             self._session_utterance_ids.add(str(utterance_id))
+        try:
+            self._schedule_filler()
+        except RuntimeError:
+            pass
 
     async def post_transcript_utterance(
             self, name: str, pcm: bytes, seconds: float,
@@ -1380,7 +1494,8 @@ class VoiceBot:
 
     async def post_bridge_event(self, event_type: str,
                                 names: list[str] | None = None,
-                                user_ids: list[str] | None = None) -> bool:
+                                user_ids: list[str] | None = None,
+                                extra_payload: dict | None = None) -> bool:
         """hybrid: 入退室イベントを voice_bridge へ通知する (再試行あり)。
 
         送信できたら True (呼び出し側のセッション状態更新用)。
@@ -1390,8 +1505,9 @@ class VoiceBot:
         ワーカー側で許可リスト設定時に拒否される (fail-close) ため、
         ここで送り忘れるとID方式の許可リストが機能しない。
         """
-        label = {"joined": "参加", "left": "退出"}.get(event_type, event_type)
-        payload: dict = {}
+        label = {"joined": "参加", "left": "退出",
+                 "heard": "聞かれた分"}.get(event_type, event_type)
+        payload: dict = dict(extra_payload or {})
         if names:
             payload["names"] = names
         if user_ids:
@@ -1414,6 +1530,81 @@ class VoiceBot:
             )
             return False
 
+    async def report_heard(self) -> None:
+        """割り込み時: 聞かれた分だけを heard イベントでワーカーへ送る。
+
+        旧ワーカーは未知イベントとして無視する (後方互換)。
+        返答文そのものはログに出さない。
+        """
+        current = self._current_reply or {}
+        snap = self._heard.snapshot(current.get("in_reply_to"))
+        if snap is None:
+            snap = {"in_reply_to": current.get("in_reply_to"),
+                    "heard_reply_ids": [], "heard_text": ""}
+        payload = {
+            "in_reply_to": snap.get("in_reply_to"),
+            "heard_reply_ids": snap.get("heard_reply_ids") or [],
+            "heard_text": (snap.get("heard_text") or "")[:4000],
+            "interrupted_reply_id": current.get("id"),
+            "interrupted": True,
+        }
+        emit("normal",
+            "[voice-bot] duplex: 聞かれた分を報告します "
+            f"(再生済み{len(payload['heard_reply_ids'])}文、"
+            f"{len(payload['heard_text'])}文字、割り込み)",
+            flush=True)
+        await self.post_bridge_event("heard", extra_payload=payload)
+
+    # -- 相槌フィラー事前合成キャッシュ (opt-in) --
+    FILLER_TEXTS = ("うん、考え中です。", "なるほど、少し待ってください。",
+                    "はい、確認しています。")
+
+    async def prepare_filler_cache(self) -> None:
+        """起動時に相槌を事前合成してキャッシュする (filler_enabled時)。"""
+        if not self.cfg.filler_enabled or self.tts_engine is None:
+            return
+        for text in self.FILLER_TEXTS:
+            try:
+                path = await asyncio.to_thread(
+                    self.tts_engine.synthesize, text)
+                self._filler_cache.append(Path(path))
+            except Exception as e:  # noqa: BLE001
+                emit("quiet",
+                    f"[voice-bot] フィラー事前合成に失敗しました: {e!r}",
+                    flush=True)
+                break
+        if self._filler_cache:
+            emit("normal",
+                f"[voice-bot] duplex: フィラー{len(self._filler_cache)}件を"
+                "事前合成しました (キャッシュ)",
+                flush=True)
+
+    def _schedule_filler(self) -> None:
+        if not self.cfg.filler_enabled or not self._filler_cache:
+            return
+        self._awaiting_reply_since = time.monotonic()
+        asyncio.create_task(self._filler_task(
+            self._awaiting_reply_since))
+
+    async def _filler_task(self, awaiting_since: float) -> None:
+        await asyncio.sleep(self.cfg.filler_delay_seconds)
+        # 返答再生が始まっていたら出さない
+        if self._awaiting_reply_since != awaiting_since or self.playing:
+            return
+        if self.vc is None or not self.vc.is_connected():
+            return
+        cached = self._filler_cache[
+            next(self._filler_cycle) % len(self._filler_cache)]
+        # play_path はファイルを消すためコピーを渡す
+        import shutil as _shutil
+        fd, name = tempfile.mkstemp(suffix=cached.suffix or ".wav",
+                                     prefix="voice-filler-")
+        os.close(fd)
+        _shutil.copyfile(cached, name)
+        emit("normal", "[voice-bot] duplex: フィラーを再生します (キャッシュ)",
+             flush=True)
+        await self.play_path(Path(name))
+
     async def post_joined_event(self, names: list[str] | None = None,
                                 user_ids: list[str] | None = None) -> bool:
         return await self.post_bridge_event("joined", names, user_ids)
@@ -1433,18 +1624,21 @@ class VoiceBot:
         )
         await self.play_path(path)
 
-    async def play_path(self, path: Path) -> None:
-        """音声ファイルを再生する。同時再生はロックで直列化し、
-        完了コールバックが来ない場合はタイムアウトで止める。"""
-        async with self._play_lock:
-            await self._play_path_locked(path)
+    async def play_path(self, path: Path) -> bool:
+        """音声ファイルを再生する。最後まで再生できたら True。
 
-    async def _play_path_locked(self, path: Path) -> None:
+        同時再生はロックで直列化し、完了コールバックが来ない場合は
+        タイムアウトで止める。割り込みで止めた場合は False
+        (聞かれた分の記録用)。"""
+        async with self._play_lock:
+            return await self._play_path_locked(path)
+
+    async def _play_path_locked(self, path: Path) -> bool:
 
         if self.vc is None or not self.vc.is_connected():
             emit("quiet", "[voice-bot] VC未接続のため再生を省略します", flush=True)
             path.unlink(missing_ok=True)
-            return
+            return False
         done = asyncio.Event()
         loop = asyncio.get_running_loop()
         play_error: list = []
@@ -1457,12 +1651,18 @@ class VoiceBot:
         self.playing = True
         self._playback_started_at = time.monotonic()
         self._barge_triggered = False
+        self._ducked_by = None
         with self._audio_lock:
             for detector in self.barge_detectors.values():
                 detector.reset()
+            for judge in self._reflex_judges.values():
+                judge.reset()
         vc = self.vc
+        completed = False
         try:
-            vc.play(make_ffmpeg_pcm_audio(path), after=_after)
+            source = make_ffmpeg_pcm_audio(path)
+            self._current_source = source
+            vc.play(source, after=_after)
             deadline = time.monotonic() + PLAYBACK_TIMEOUT_SECONDS
             while not done.is_set():
                 if not vc.is_connected():
@@ -1490,6 +1690,8 @@ class VoiceBot:
                         done.wait(), timeout=min(1.0, remaining))
                 except TimeoutError:
                     pass
+            completed = done.is_set() and not play_error \
+                and not self._barge_triggered
             if play_error:
                 # reprだけでは原因が分からなかった (NotImplementedError
                 # の発生箇所が追えなかった) ためトレースバックを出す。
@@ -1504,9 +1706,13 @@ class VoiceBot:
             self.playing = False
             self._playback_started_at = None
             self._barge_triggered = False
+            self._current_source = None
+            self._ducked_by = None
             with self._audio_lock:
                 for detector in self.barge_detectors.values():
                     detector.reset()
+                for judge in self._reflex_judges.values():
+                    judge.reset()
                 if not barged:
                     # 割り込みでなければ再生中に溜まった音はエコーとして捨てる。
                     # 割り込み時は発話の途中なので区切り状態を残し、
@@ -1514,6 +1720,7 @@ class VoiceBot:
                     for seg in self.segmenters.values():
                         seg.reset()
             path.unlink(missing_ok=True)
+        return completed
 
     # -- hybrid: voice_bridge から返答音声 (opus/wav) を受信 --
     def _forget_reply_id_memory(self) -> None:
@@ -1932,12 +2139,16 @@ class VoiceBot:
                         return
                     continue
                 self._current_reply = reply
+                self._awaiting_reply_since = None
                 # 返答文はログに出さない
                 emit("normal",
                     f"[voice-bot] 返答を再生します (id={reply['id']})",
                     flush=True,
                 )
-                await self.play_path(path)
+                completed = await self.play_path(path)
+                if completed:
+                    self._heard.note_played(reply)
+                    self._last_reply_played_at = time.monotonic()
             except asyncio.CancelledError:
                 Path(path).unlink(missing_ok=True)
                 raise
@@ -2014,6 +2225,8 @@ class VoiceBot:
             except Exception as e:  # noqa: BLE001 - 原因を出して止める (自動切替なし)
                   emit("quiet", f"[voice-bot] 読み上げエンジンの準備に失敗しました: {e}", flush=True)
                   return 1
+
+        await self.prepare_filler_cache()
 
         intents = discord.Intents.default()
         intents.voice_states = True

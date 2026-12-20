@@ -77,6 +77,13 @@ def options_to_env(options: dict) -> dict[str, str]:
         "LOG_LEVEL": str(options.get("log_level") or "normal").strip().lower(),
         # 旧設定に項目が無ければ既定ON
         "BARGE_IN_ENABLED": "1" if options.get("barge_in_enabled", True) else "0",
+        "DUPLEX_MODE": str(options.get("duplex_mode") or "duck").strip().lower(),
+        "DUCK_VOLUME": str(options.get("duck_volume", 0.3)),
+        "BARGE_IN_SECONDS": str(options.get("barge_in_seconds", 0.8)),
+        "ECHO_GUARD_FACTOR": str(options.get("echo_guard_factor", 1.25)),
+        "ECHO_GRACE_SECONDS": str(options.get("echo_grace_seconds", 0.3)),
+        "FILLER_ENABLED": "1" if options.get("filler_enabled") else "0",
+        "FILLER_DELAY_SECONDS": str(options.get("filler_delay_seconds", 2.5)),
         "VAD_ENGINE": str(options.get("vad_engine") or "silero").strip(),
         "UTTERANCE_FORMAT": str(
             options.get("utterance_format") or "auto").strip().lower(),

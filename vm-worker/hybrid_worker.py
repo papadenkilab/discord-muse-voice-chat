@@ -1130,7 +1130,8 @@ def fixed_answer(text: str, entities: dict | None = None, get_state=None,
 
 def append_history(path: Path, speaker: str, text: str, reply: str,
                    text_raw: str | None = None,
-                   max_turns: int = HISTORY_MAX_TURNS) -> None:
+                   max_turns: int = HISTORY_MAX_TURNS,
+                   utterance_id=None) -> None:
     """会話1往復をhistory.jsonlへ追記し、直近max_turns往復に切り詰める。
 
     1行1往復: {"ts","speaker","text","reply"} (補正があった場合は
@@ -1145,6 +1146,8 @@ def append_history(path: Path, speaker: str, text: str, reply: str,
     }
     if text_raw is not None and text_raw != text:
         record["text_raw"] = str(text_raw)[:MAX_TRANSCRIPT_CHARS]
+    if utterance_id is not None:
+        record["utterance_id"] = utterance_id
     try:
         lines = []
         if path.is_file():
@@ -1176,6 +1179,50 @@ def append_history(path: Path, speaker: str, text: str, reply: str,
             raise
     except Exception as e:  # noqa: BLE001 - 記録失敗で会話を止めない
         log(f"会話履歴の記録エラー: {e!r}")
+
+
+def mark_history_interrupted(path: Path, utterance_id,
+                             heard_text: str) -> bool:
+    """割り込み時: 履歴の返答を「聞かれた分」に差し替える (duplex試作)。
+
+    utterance_id が一致する直近レコードの reply を heard_text にし、
+    interrupted / reply_full を残す。見つからなければ False。
+    返答担当が「全部言った」と誤解して文脈がずれるのを防ぐ。
+    """
+    try:
+        if not path.is_file():
+            return False
+        lines = [line for line in
+                 path.read_text(encoding="utf-8", errors="replace")
+                 .splitlines() if line.strip()]
+        for index in range(len(lines) - 1, -1, -1):
+            try:
+                record = json.loads(lines[index])
+            except ValueError:
+                continue
+            if str(record.get("utterance_id")) != str(utterance_id):
+                continue
+            if record.get("reply") != heard_text:
+                record["reply_full"] = record.get("reply")
+            record["reply"] = str(heard_text)[:20000]
+            record["interrupted"] = True
+            lines[index] = json.dumps(record, ensure_ascii=False)
+            fd, name = tempfile.mkstemp(dir=path.parent,
+                                        prefix=path.name + ".",
+                                        suffix=".tmp")
+            tmp = Path(name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+                tmp.replace(path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            return True
+        return False
+    except Exception as e:  # noqa: BLE001 - 記録失敗で会話を止めない
+        log(f"聞かれた分の履歴反映エラー: {e!r}")
+        return False
 
 
 def split_sentences(text: str, min_chars: int = 5) -> list[str]:
@@ -3666,7 +3713,7 @@ class HybridWorker:
         # 会話履歴を永続化 (返答担当の再起動時に文脈を引き継ぐため。
         # echoモードでも記録する。失敗しても会話は止めない)
         append_history(self.history_path, speaker, text, reply,
-                       text_raw=text_raw)
+                       text_raw=text_raw, utterance_id=item.get("id"))
         total = time.monotonic() - detected_at
         self.last_processing_seconds = total
         load_part = ""
@@ -3700,6 +3747,20 @@ class HybridWorker:
             return True
         self._current_posted = False
         event_type = str(item.get("type") or "")
+        if event_type == "heard":
+            # duplex試作: 割り込みで聞かれた分だけ履歴へ反映する
+            payload = item.get("payload") \
+                if isinstance(item.get("payload"), dict) else {}
+            heard_text = str(payload.get("heard_text")
+                             or item.get("heard_text") or "")
+            updated = mark_history_interrupted(
+                self.history_path,
+                payload.get("in_reply_to", item.get("in_reply_to")),
+                heard_text)
+            log(f"(割り込み) 聞かれた分 {len(heard_text)}文字を"
+                f"履歴へ{'反映しました' if updated else '反映できませんでした'}")
+            self.processed_events.add(eid)
+            return True
         if event_type == "left":
             log("(退出)")
             self.deactivate()
