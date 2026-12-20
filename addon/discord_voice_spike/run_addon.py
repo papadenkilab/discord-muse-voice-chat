@@ -73,6 +73,8 @@ def options_to_env(options: dict) -> dict[str, str]:
         "REPLY_ECHO_TRANSCRIPT": "1" if options.get("reply_echo_transcript") else "0",
         # 話者名・文字起こし・返答文のログ出力 (既定OFF=メタ情報のみ)
         "DEBUG_LOG_CONTENT": "1" if options.get("debug_log_content") else "0",
+        # ログ量 quiet/normal/verbose (既定normal。不正値はnormal扱い)
+        "LOG_LEVEL": str(options.get("log_level") or "normal").strip().lower(),
         # 旧設定に項目が無ければ既定ON
         "BARGE_IN_ENABLED": "1" if options.get("barge_in_enabled", True) else "0",
         "VAD_ENGINE": str(options.get("vad_engine") or "silero").strip(),

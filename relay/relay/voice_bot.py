@@ -34,6 +34,7 @@ import wave
 from pathlib import Path
 
 from . import dave_patch
+from .loglevel import emit
 from .audio_decode import AudioDecodeError, decode_reply_to_pcm
 from .config import RelayConfig
 from .local_bridge import LocalBridge
@@ -147,18 +148,18 @@ class VoiceBot:
                 from . import silero_vad
 
                 silero_vad.load_silero_vad()  # 起動時に読めるか確認だけする
-                print(f"[relay] VAD: Silero (無音確定 {cfg.vad_silence}秒)",
+                emit("normal", f"[relay] VAD: Silero (無音確定 {cfg.vad_silence}秒)",
                       flush=True)
             except Exception as e:  # noqa: BLE001 - VADで常駐を落とさない
                 self._silero_failed = True
-                print(
+                emit("quiet",
                     f"[relay] 警告: Silero VADを読み込めませんでした: {e!r}。"
                     "エネルギーVADで続行します "
                     "(sherpa-onnx を入れると Silero が有効になります)",
                     flush=True,
                 )
         else:
-            print(f"[relay] VAD: エネルギー (無音確定 {cfg.vad_silence}秒)",
+            emit("normal", f"[relay] VAD: エネルギー (無音確定 {cfg.vad_silence}秒)",
                   flush=True)
         self._audio_lock = threading.Lock()
         # names は LRU 順 (直近に話した順)。_last_seen と合わせて
@@ -322,7 +323,7 @@ class VoiceBot:
             return silero_vad.load_silero_vad(threshold=threshold).feed
         except Exception as e:  # noqa: BLE001
             self._silero_failed = True
-            print(f"[relay] 警告: Silero VAD生成に失敗: {e!r}。"
+            emit("quiet", f"[relay] 警告: Silero VAD生成に失敗: {e!r}。"
                   "エネルギーVADで続行します", flush=True)
             return None
 
@@ -411,7 +412,7 @@ class VoiceBot:
             ):
                 self._enqueue(uid, utterance)
         if trigger:
-            print("[relay] 割り込み発話を検知しました。再生を停止します",
+            emit("normal", "[relay] 割り込み発話を検知しました。再生を停止します",
                   flush=True)
             if self.loop is not None:
                 self.loop.call_soon_threadsafe(self._handle_barge_in, uid)
@@ -436,7 +437,7 @@ class VoiceBot:
                 self.queue.task_done()
             except asyncio.QueueEmpty:
                 pass
-            print("[relay] 発話キューが満杯のため古い発話を破棄しました",
+            emit("quiet", "[relay] 発話キューが満杯のため古い発話を破棄しました",
                   flush=True)
             try:
                 self.queue.put_nowait(item)
@@ -548,14 +549,14 @@ class VoiceBot:
             return
         discarded = self.discard_pending_replies()
         if discarded:
-            print(f"[relay] 割り込みのため未再生の返答 {discarded} 件を"
+            emit("normal", f"[relay] 割り込みのため未再生の返答 {discarded} 件を"
                   "破棄しました", flush=True)
         vc = self.vc
         if vc is not None:
             try:
                 vc.stop()
             except Exception as e:  # noqa: BLE001
-                print(f"[relay] 再生停止エラー: {e!r}", flush=True)
+                emit("quiet", f"[relay] 再生停止エラー: {e!r}", flush=True)
 
     async def poll_loop(self) -> None:
         """パケットが止まった話者の発話を確定させる。"""
@@ -596,7 +597,7 @@ class VoiceBot:
                 if attempt >= RETRY_ATTEMPTS or (
                         retryable is not None and not retryable(e)):
                     raise
-                print(f"[relay] {label}に失敗 ({e!r})。"
+                emit("quiet", f"[relay] {label}に失敗 ({e!r})。"
                       f"{delay:.1f}秒後に再試行します "
                       f"({attempt}/{RETRY_ATTEMPTS})", flush=True)
                 await asyncio.sleep(delay)
@@ -624,7 +625,7 @@ class VoiceBot:
             if opus is not None:
                 audio, filename = opus, "utterance.opus"
             elif self.cfg.utterance_format == "opus":
-                print("[relay] opus圧縮できないためwavで"
+                emit("normal", "[relay] opus圧縮できないためwavで"
                       "登録します (ffmpeg確認)", flush=True)
         client_id = uuid.uuid4().hex
         try:
@@ -640,7 +641,7 @@ class VoiceBot:
             if not filename.endswith(".opus"):
                 raise
             self._opus_utterance_rejected = True
-            print("[relay] opus発話が拒否されました。wavで再送し、"
+            emit("quiet", "[relay] opus発話が拒否されました。wavで再送し、"
                   "以後もwavで登録します", flush=True)
             audio, filename = wav, "utterance.wav"
             client_id = uuid.uuid4().hex
@@ -650,12 +651,12 @@ class VoiceBot:
                     name, seconds, audio, client_id=client_id,
                     user_id=str(uid), filename=filename))
             self._note_utterance_posted(utterance_id)
-            print(f"[relay] 発話を登録しました (id={utterance_id}, "
+            emit("quiet", f"[relay] 発話を登録しました (id={utterance_id}, "
                   f"wav {len(audio) / 1024:.1f}KB, "
                   "opus拒否のためフォールバック)", flush=True)
             return
         self._note_utterance_posted(utterance_id)
-        print(f"[relay] 発話を登録しました (id={utterance_id}, "
+        emit("normal", f"[relay] 発話を登録しました (id={utterance_id}, "
               f"{filename.rsplit('.', 1)[-1]} "
               f"{len(audio) / 1024:.1f}KB)", flush=True)
 
@@ -665,7 +666,7 @@ class VoiceBot:
             try:
                 seconds = len(pcm) / BYTES_PER_SECOND
                 # 話者名・ユーザーIDはログに出さない (ストアへだけ渡す)
-                print(f"[relay] {seconds:.1f}秒の発話を登録します",
+                emit("verbose", f"[relay] {seconds:.1f}秒の発話を登録します",
                       flush=True)
                 await self.register_utterance(name, seconds, pcm, uid)
             except Exception:  # noqa: BLE001 - 1発話の失敗で落とさない
@@ -729,9 +730,9 @@ class VoiceBot:
                 f"{label}イベント登録",
                 lambda: self.bridge.post_event(
                     event_type, payload, client_id=client_id))
-            print(f"[relay] {label}イベントを登録しました", flush=True)
+            emit("verbose", f"[relay] {label}イベントを登録しました", flush=True)
         except Exception as e:  # noqa: BLE001
-            print(f"[relay] {label}イベント登録エラー: {e}", flush=True)
+            emit("quiet", f"[relay] {label}イベント登録エラー: {e}", flush=True)
 
     # -- 再生 (ffmpeg不要: 自前デコード → PCMAudio) --
     def _make_audio_source(self, reply: dict, data: bytes):
@@ -745,7 +746,7 @@ class VoiceBot:
             ffmpeg = shutil.which("ffmpeg")
             if not ffmpeg:
                 raise
-            print(f"[relay] 自前デコード不可のため ffmpeg で再生します: {e}",
+            emit("normal", f"[relay] 自前デコード不可のため ffmpeg で再生します: {e}",
                   flush=True)
             suffix = Path(str(reply.get("filename") or "reply.wav")).suffix
             if suffix.lower() not in (".opus", ".ogg", ".wav", ".mp3",
@@ -773,7 +774,7 @@ class VoiceBot:
 
     async def play_reply(self, reply: dict, data: bytes) -> None:
         if self.vc is None or not self.vc.is_connected():
-            print("[relay] VC未接続のため再生を省略します", flush=True)
+            emit("quiet", "[relay] VC未接続のため再生を省略します", flush=True)
             return
         source, tmp_path = await asyncio.to_thread(
             self._make_audio_source, reply, data)
@@ -794,7 +795,7 @@ class VoiceBot:
                 await asyncio.wait_for(
                     done.wait(), timeout=PLAYBACK_TIMEOUT_SECONDS)
             except TimeoutError:
-                print("[relay] 再生がタイムアウトしたため停止します",
+                emit("quiet", "[relay] 再生がタイムアウトしたため停止します",
                       flush=True)
                 try:
                     self.vc.stop()
@@ -858,7 +859,7 @@ class VoiceBot:
                 return False
         except (TypeError, ValueError):
             return False
-        print("[relay] 返答IDの巻き戻りを検知。"
+        emit("verbose", "[relay] 返答IDの巻き戻りを検知。"
               f"{self.last_reply_id} -> {latest}", flush=True)
         self.last_reply_id = latest
         self._cursor_epoch += 1
@@ -897,7 +898,7 @@ class VoiceBot:
                             and self._reply_id_high_water is not None \
                             and latest_int < self._reply_id_high_water:
                         # 不在中にストアが作り直されIDが巻き戻った
-                        print("[relay] 返答IDの巻き戻りを検知。"
+                        emit("verbose", "[relay] 返答IDの巻き戻りを検知。"
                               f"{self._reply_id_high_water} -> {latest}",
                               flush=True)
                         self._forget_processed_replies()
@@ -906,7 +907,7 @@ class VoiceBot:
                         self.last_reply_id)
                     if self._cursor_ready_event is not None:
                         self._cursor_ready_event.set()
-                    print(f"[relay] 返答待ち開始 (最新reply id="
+                    emit("verbose", f"[relay] 返答待ち開始 (最新reply id="
                           f"{self.last_reply_id})", flush=True)
                 else:
                     # ストア側IDが巻き戻っていたら追従する (取りこぼし
@@ -937,7 +938,7 @@ class VoiceBot:
                             # 再取得する (last_reply_id を進めない)。
                             # 退出時は世代とカーソルがリセットされる
                             # ため再入室後に再生することはない
-                            print("[relay] 返答キューが満杯のため"
+                            emit("verbose", "[relay] 返答キューが満杯のため"
                                   "取得を一時停止します", flush=True)
                             await asyncio.sleep(1.0)
                             break
@@ -959,7 +960,7 @@ class VoiceBot:
                 now = time.monotonic()
                 if now - getattr(self, "_last_poll_error_log", 0) >= 60:
                     self._last_poll_error_log = now
-                    print(f"[relay] 返答ポーリングエラー: {e}", flush=True)
+                    emit("quiet", f"[relay] 返答ポーリングエラー: {e}", flush=True)
                 await asyncio.sleep(0.3)
                 continue
             if time.monotonic() - started < 1.0:
@@ -1004,7 +1005,7 @@ class VoiceBot:
                     self._stale_reply_tasks.add(task)
                     task.add_done_callback(
                         self._stale_reply_tasks.discard)
-                print(f"[relay] 警告: 返答タスク {len(pending)} 件が"
+                emit("quiet", f"[relay] 警告: 返答タスク {len(pending)} 件が"
                       f"cancel後{CANCEL_WAIT_TIMEOUT_SECONDS:.0f}秒で"
                       "終わりませんでした。再度cancelして続行します",
                       flush=True)
@@ -1088,14 +1089,14 @@ class VoiceBot:
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout)
         except TimeoutError:
-            print("[relay] 返答カーソルの初回取得が"
+            emit("verbose", "[relay] 返答カーソルの初回取得が"
                   f"{timeout:.0f}秒以内に終わらなかったため、"
                   "参加イベントを先に送ります", flush=True)
 
     async def ensure_reply_tasks(self) -> None:
         """参加中に返答タスクが死んでいたらカーソル保持で再起動する。"""
         if self._joined and not self._reply_tasks_alive():
-            print("[relay] 返答タスクの停止を検知。再起動します", flush=True)
+            emit("quiet", "[relay] 返答タスクの停止を検知。再起動します", flush=True)
             await self.start_reply_tasks(reset_cursor=False)
 
     async def stop_reply_tasks(self) -> None:
@@ -1167,7 +1168,7 @@ class VoiceBot:
                     return
                 attempts = self._reply_download_attempts.get(rid, 0) + 1
                 if attempts >= MAX_REPLY_DOWNLOAD_ATTEMPTS:
-                    print(f"[relay] 返答音声の取得エラー: {e}。"
+                    emit("quiet", f"[relay] 返答音声の取得エラー: {e}。"
                           f"{attempts}回失敗したためこの返答は"
                           "諦めます", flush=True)
                     _remember(self.processed_reply_ids, rid)
@@ -1178,7 +1179,7 @@ class VoiceBot:
                             > MAX_TRACKED_IDS:
                         self._reply_download_attempts.pop(
                             next(iter(self._reply_download_attempts)))
-                    print(f"[relay] 返答音声の取得エラー: {e}。"
+                    emit("quiet", f"[relay] 返答音声の取得エラー: {e}。"
                           "再取得します", flush=True)
                     self._rewind_cursor_below([rid])
             finally:
@@ -1219,15 +1220,15 @@ class VoiceBot:
                     continue
                 self._current_reply = reply
                 # 返答本文はログに出さない (個人情報・会話内容のため)
-                print(f"[relay] 返答を再生します (id={reply['id']})",
+                emit("normal", f"[relay] 返答を再生します (id={reply['id']})",
                       flush=True)
                 await self.play_reply(reply, data)
             except asyncio.CancelledError:
                 raise
             except AudioDecodeError as e:
-                print(f"[relay] 返答を再生できません: {e}", flush=True)
+                emit("normal", f"[relay] 返答を再生できません: {e}", flush=True)
             except Exception as e:  # noqa: BLE001
-                print(f"[relay] 返答音声の再生エラー: {e}", flush=True)
+                emit("quiet", f"[relay] 返答音声の再生エラー: {e}", flush=True)
             finally:
                 if self._current_reply is reply:
                     self._current_reply = None
@@ -1291,7 +1292,7 @@ class VoiceBot:
                     try:
                         await vc.disconnect()
                     except Exception as e:  # noqa: BLE001
-                        print(f"[relay] VC退出エラー: {e!r}", flush=True)
+                        emit("quiet", f"[relay] VC退出エラー: {e!r}", flush=True)
                 if post_left and was_joined:
                     await bot.post_bridge_event("left")
 
@@ -1330,7 +1331,7 @@ class VoiceBot:
                     if not isinstance(channel, discord.VoiceChannel):
                         # 種別違いで無言停止しない。設定修正やキャッシュ
                         # 回復に備えて間隔を空けて再判定し続ける
-                        print("[relay] 設定されたチャンネルは"
+                        emit("quiet", "[relay] 設定されたチャンネルは"
                               "ボイスチャンネルではありません。"
                               "設定を確認してください。"
                               f"{backoff}秒後に再判定します", flush=True)
@@ -1347,13 +1348,13 @@ class VoiceBot:
                     if bot._joined and connected and not bot._listening:
                         # connect 成功後に listen が失敗した等、
                         # 「接続済みだが聞いていない」状態から復旧する
-                        print("[relay] 接続済みですが受信が始まって"
+                        emit("quiet", "[relay] 接続済みですが受信が始まって"
                               "いないため再参加します", flush=True)
                         await leave(post_left=True)
                         connected = False
                     if (bot._joined or bot._session_open) \
                             and not connected and humans == 0:
-                        print("[relay] VC切断中に全員退出したため待機に戻ります",
+                        emit("quiet", "[relay] VC切断中に全員退出したため待機に戻ります",
                               flush=True)
                         await leave(post_left=True)
                         connected = False
@@ -1361,7 +1362,7 @@ class VoiceBot:
                             and bot._joined:
                         # 全員退出→再入室が再判定より速かった。退出と
                         # して未再生返答を破棄し、次周期で新規参加する
-                        print("[relay] 全員退出後の再入室を検知したため、"
+                        emit("quiet", "[relay] 全員退出後の再入室を検知したため、"
                               "退出してから参加し直します", flush=True)
                         bot._saw_empty = False
                         await leave(post_left=True)
@@ -1372,7 +1373,7 @@ class VoiceBot:
                     if bot._joined and not connected and humans > 0:
                         # 予期しない切断: left/joined は送らず、返答
                         # タスクとカーソル・キューを保持して再参加する
-                        print("[relay] VCから切断されました。"
+                        emit("quiet", "[relay] VCから切断されました。"
                               "left/joinedは送らず再参加します",
                               flush=True)
                         await disconnect_vc()
@@ -1415,14 +1416,14 @@ class VoiceBot:
                         announced_waiting = False
                         backoff = 5
                         # チャンネル名・参加者名はログに出さない (人数のみ)
-                        print(f"[relay] メンバー {humans} 人を検知して"
+                        emit("quiet", f"[relay] メンバー {humans} 人を検知して"
                               "参加しました。話しかけてください", flush=True)
                         # セッション継続中 (切断からの再参加) は
                         # カーソルとキューを保持し、joined も送らない
                         await bot.start_reply_tasks(
                             reset_cursor=not session_open)
                         if session_open:
-                            print("[relay] 切断からの再参加のため"
+                            emit("verbose", "[relay] 切断からの再参加のため"
                                   "参加イベントは送り直しません",
                                   flush=True)
                         else:
@@ -1437,7 +1438,7 @@ class VoiceBot:
                                 [uid for _name, uid in members])
                             bot._session_open = True
                     elif action == "leave":
-                        print("[relay] 全員退出したためVCから退出します",
+                        emit("quiet", "[relay] 全員退出したためVCから退出します",
                               flush=True)
                         await leave(post_left=True)
                     elif bot._joined:
@@ -1445,7 +1446,7 @@ class VoiceBot:
                     if humans == 0 and not announced_waiting \
                             and action != "leave":
                         announced_waiting = True
-                        print("[relay] 対象VCは無人のため待機中です "
+                        emit("quiet", "[relay] 対象VCは無人のため待機中です "
                               "(メンバーが入ったら参加します)", flush=True)
                     try:
                         await asyncio.wait_for(event.wait(), timeout=5)
@@ -1456,7 +1457,7 @@ class VoiceBot:
                 except Exception as e:  # noqa: BLE001
                     if bot._closing:
                         return
-                    print(f"[relay] 接続エラー: {e!r}。"
+                    emit("quiet", f"[relay] 接続エラー: {e!r}。"
                           f"{backoff}秒後に再試行します", flush=True)
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 60)
@@ -1487,7 +1488,7 @@ class VoiceBot:
                 if done_task.cancelled() or bot._closing:
                     return
                 error = done_task.exception()
-                print(f"[relay] タスク {name} が終了しました "
+                emit("quiet", f"[relay] タスク {name} が終了しました "
                       f"({error!r})。5秒後に再起動します", flush=True)
                 if bot.loop is not None:
                     bot.loop.call_later(5, spawn, factory, name)
@@ -1497,7 +1498,7 @@ class VoiceBot:
         @client.event
         async def on_ready() -> None:
             # ログイン名はログに出さない (メタ情報のみ)
-            print("[relay] ログインしました", flush=True)
+            emit("quiet", "[relay] ログインしました", flush=True)
             if client.user is not None:
                 bot.bot_user_id = client.user.id
             if bot.tasks_started:
@@ -1519,13 +1520,13 @@ class VoiceBot:
         async def wait_stop() -> None:
             await stop.wait()
             bot._closing = True
-            print("[relay] 終了シグナルを受けました。退出します", flush=True)
+            emit("quiet", "[relay] 終了シグナルを受けました。退出します", flush=True)
             bot.notify_voice_state_change()  # supervise の待ちを起こす
             await leave(post_left=True)
             await client.close()
 
         asyncio.create_task(wait_stop())
         await client.start(self.cfg.discord_bot_token)
-        print(f"[relay] 終了しました (DAVE復号失敗 合計 "
+        emit("quiet", f"[relay] 終了しました (DAVE復号失敗 合計 "
               f"{dave_patch.fail_count} 回)", flush=True)
         return 0

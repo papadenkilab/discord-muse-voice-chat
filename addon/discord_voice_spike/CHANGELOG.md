@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.11
+
+- ログ量設定 `log_level`（quiet / normal 既定 / verbose）を追加: quietは警告・エラーと参加/退出のみ、normalは主要イベント（参加・発話/transcript送信・返答再生）と計測サマリ、verboseはライブラリINFOと詳細診断も出す。従来normalでも出ていたdiscord.py / voice_recvのINFO（WS payloadのextra keys警告、RTCP通知、ハンドシェイク行）はverboseのときだけ出すようにし、切断などのWARNING以上は全レベルで残す。エラー・トレースバックは全レベルで出す。文字起こし内容の出力可否は従来どおり `debug_log_content` が別に制御する。Python中継も環境変数 `LOG_LEVEL` で同様に切り替えられる
+- 宅内文字起こしは発話終了（VAD確定）後に発話全体を処理するオフライン方式で、ストリーミング（部分）文字起こしは未対応である旨をREADMEに明記
+
 ## 0.1.10
 
 - `stt_location: ha` のtranscript送信がHTTP 400で拒否される問題を修正: aiohttpのFormDataはファイルpartが無いと `application/x-www-form-urlencoded` になり、統合のmultipart必須チェックに弾かれていた。MultipartWriterで明示的にmultipart/form-dataを組み立てるようにした。あわせてHTTPエラー時に統合のエラー理由（静的メッセージのみ）をログへ出すようにした。統合0.1.4ではurlencodedのtext配送も受け付ける（旧アドオン互換）

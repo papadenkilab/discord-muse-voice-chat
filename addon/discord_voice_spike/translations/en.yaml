@@ -35,3 +35,6 @@ configuration:
   haas_threads:
     name: Haas threads
     description: 0 (default, auto up to 4) to 8. 4 is a good value on Pentium J4205-class CPUs.
+  log_level:
+    name: Log level
+    description: quiet (warnings/errors and join/leave only) / normal (default, key events and timings, library INFO suppressed) / verbose (library INFO and detailed diagnostics). Transcript content is controlled separately by debug_log_content.

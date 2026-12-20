@@ -24,6 +24,8 @@ edge 合成にも期限・空結果チェック・失敗時の後始末がある
 
 from __future__ import annotations
 
+from loglevel import emit
+
 import base64
 import itertools
 import json
@@ -204,7 +206,7 @@ class IrodoriTts:
     def _start(self) -> None:
         Path(IRODORI_HOME).mkdir(parents=True, exist_ok=True)
         env = minimal_env(IRODORI_HOME)
-        print(
+        emit("normal",
             f"[tts] irodori-cpu worker を起動します (model={self.model}, "
             f"precision={self.precision}, voice={self.voice_name})。"
             "初回はモデル約1.65GBのダウンロードがあり、数分かかります…",
@@ -241,7 +243,7 @@ class IrodoriTts:
         model = msg.get("model") if isinstance(msg.get("model"), dict) else {}
         self.sample_rate = _valid_sample_rate(
             model.get("sample_rate"), 48000)
-        print(
+        emit("normal",
             f"[tts] irodori-cpu 準備完了 ({time.monotonic() - t0:.0f}秒、"
             f"sample_rate={self.sample_rate})",
             flush=True,
@@ -407,7 +409,7 @@ class IrodoriTts:
             try:
                 pcm = self._synthesize_once(text)
             except Exception as e:  # noqa: BLE001 - worker再起動で1回だけ再試行
-                print(
+                emit("quiet",
                     f"[tts] irodori 合成に失敗 ({e!r})。worker を再起動して再試行します",
                     flush=True,
                 )
@@ -438,7 +440,7 @@ def normalize_chibi_voice(voice: str) -> str:
     v = (voice or "").strip().lower()
     if v in CHIBI_VOICES:
         return v
-    print(f"[tts] chibi_voice='{voice}' は不明な値です。mio として扱います",
+    emit("quiet", f"[tts] chibi_voice='{voice}' は不明な値です。mio として扱います",
           flush=True)
     return "mio"
 
@@ -499,7 +501,7 @@ class ChibiTts(IrodoriTts):
             self._kill()
             raise
         self.sample_rate = _valid_sample_rate(msg.get("sample_rate"), 24000)
-        print(f"[tts] chibi-tts 準備完了 ({time.monotonic() - t0:.2f}秒、"
+        emit("normal", f"[tts] chibi-tts 準備完了 ({time.monotonic() - t0:.2f}秒、"
               f"voice={self.voice}、sample_rate={self.sample_rate})",
               flush=True)
 
@@ -539,7 +541,7 @@ def normalize_precision(precision: str) -> str:
     p = (precision or "").strip().lower()
     if p in ("f32", "int8", "bf16"):
         return p
-    print(
+    emit("quiet",
         f"[tts] irodori_precision='{precision}' は不明な値です。f32 として扱います",
         flush=True,
     )
@@ -555,7 +557,7 @@ def load_tts(tts_engine: str, edge_voice: str, irodori_model: str,
     if tts_engine == "edge":
         return EdgeTts(edge_voice)
     if tts_engine != "irodori":
-        print(
+        emit("quiet",
             f"[tts] tts_engine='{tts_engine}' は不明な値です。"
             "irodori として扱います",
             flush=True,

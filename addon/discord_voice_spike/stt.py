@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from loglevel import emit
+
 import audioop
 import hashlib
 import os
@@ -271,14 +273,14 @@ def ensure_sensevoice_model(model_dir: str | Path) -> Path:
     if (model_dir / "model.int8.onnx").exists() or (
         model_dir / "tokens.txt"
     ).exists():
-        print(
+        emit("quiet",
             "[stt] 既存のSenseVoiceモデルがSHA256検証に一致しないため"
             "再取得します",
             flush=True,
         )
 
     model_dir.mkdir(parents=True, exist_ok=True)
-    print(
+    emit("normal",
         f"[stt] SenseVoiceモデルをダウンロードします (約156MB、初回のみ): "
         f"{SENSEVOICE_MODEL_URL}",
         flush=True,
@@ -290,7 +292,7 @@ def ensure_sensevoice_model(model_dir: str | Path) -> Path:
 
         def progress(downloaded: int) -> None:
             if downloaded >= next_report[0]:
-                print(
+                emit("verbose",
                     f"[stt] ダウンロード中… {downloaded // (1024 * 1024)}MB",
                     flush=True,
                 )
@@ -302,7 +304,7 @@ def ensure_sensevoice_model(model_dir: str | Path) -> Path:
             deadline_seconds=SENSEVOICE_DOWNLOAD_DEADLINE_SECONDS,
             progress=progress,
         )
-        print(
+        emit("normal",
             f"[stt] ダウンロード完了 ({downloaded // (1024 * 1024)}MB、"
             f"{time.monotonic() - t0:.0f}秒)。SHA256を検証して展開します…",
             flush=True,
@@ -335,7 +337,7 @@ def ensure_sensevoice_model(model_dir: str | Path) -> Path:
             " (自動でwhisperには切り替えません)"
         ) from e
     archive.unlink(missing_ok=True)
-    print(
+    emit("normal",
         f"[stt] SenseVoiceモデル準備完了 (合計 {time.monotonic() - t0:.0f}秒、"
         f"保存先 {model_dir})",
         flush=True,
@@ -352,7 +354,7 @@ class SenseVoiceEngine(_TranscribeDeadline):
 
         path = ensure_sensevoice_model(model_dir)
         threads = max(1, min(4, os.cpu_count() or 2))
-        print(
+        emit("normal",
             f"[stt] SenseVoiceモデルを読み込み中 (num_threads={threads})…",
             flush=True,
         )
@@ -364,7 +366,7 @@ class SenseVoiceEngine(_TranscribeDeadline):
             language="ja",
             use_itn=True,
         )
-        print(
+        emit("normal",
             f"[stt] SenseVoiceモデル読み込み完了 ({time.monotonic() - t0:.1f}秒)",
             flush=True,
         )
@@ -392,7 +394,7 @@ class WhisperEngine(_TranscribeDeadline):
 
         self.name = f"whisper-{model_name}"
         Path(model_dir).mkdir(parents=True, exist_ok=True)
-        print(
+        emit("normal",
             f"[stt] Whisperモデル '{model_name}' を読み込み中"
             f" (初回はダウンロードあり、保存先 {model_dir})…",
             flush=True,
@@ -409,7 +411,7 @@ class WhisperEngine(_TranscribeDeadline):
             WHISPER_LOAD_DEADLINE_SECONDS,
             f"Whisperモデル '{model_name}' の準備",
         )
-        print(f"[stt] モデル読み込み完了 ({time.monotonic() - t0:.1f}秒)", flush=True)
+        emit("normal", f"[stt] モデル読み込み完了 ({time.monotonic() - t0:.1f}秒)", flush=True)
 
     def transcribe(self, pcm: bytes) -> str:
         return self._run_transcribe(
@@ -440,7 +442,7 @@ def load_engine(stt_engine: str, whisper_model: str, whisper_dir: str,
     """
     if stt_engine == "haas":
         if haas_quant:
-            print(
+            emit("quiet",
                 "[stt] haas_quant はアドオン側Haas (ONNX int8) では"
                 "使われません (無視します)",
                 flush=True,
@@ -449,7 +451,7 @@ def load_engine(stt_engine: str, whisper_model: str, whisper_dir: str,
     if stt_engine == "whisper":
         return WhisperEngine(whisper_model, whisper_dir)
     if stt_engine != "sensevoice":
-        print(
+        emit("quiet",
             f"[stt] stt_engine='{stt_engine}' は不明な値です。"
             "sensevoice として扱います",
             flush=True,
@@ -520,7 +522,7 @@ def ensure_haas_model(model_dir: str | Path) -> Path:
         return model_dir
     model_dir.mkdir(parents=True, exist_ok=True)
     total = sum(HAAS_ONNX_FILES[rel][0] for rel in missing)
-    print(
+    emit("normal",
         f"[stt] Haas-ja-v1.5モデル (ONNX int8、約{total // (1024*1024)}MB、"
         f"{len(missing)}ファイル) をダウンロードします (初回のみ): "
         f"https://huggingface.co/{HAAS_REPO}",
@@ -540,7 +542,7 @@ def ensure_haas_model(model_dir: str | Path) -> Path:
 
             def progress(downloaded: int, base: int = done[0]) -> None:
                 if base + downloaded >= next_report[0]:
-                    print(
+                    emit("verbose",
                         f"[stt] ダウンロード中… "
                         f"{(base + downloaded) // (1024 * 1024)}MB"
                         f" / {total // (1024 * 1024)}MB",
@@ -563,7 +565,7 @@ def ensure_haas_model(model_dir: str | Path) -> Path:
             f"Haasモデルの取得に失敗しました: {e!r}。HAの"
             "インターネット接続と空き容量 (約628MB) を確認して"
             "アドオンを再起動してください") from e
-    print(
+    emit("normal",
         f"[stt] Haasモデル準備完了 ({time.monotonic() - t0:.0f}秒、"
         f"保存先 {model_dir})",
         flush=True,
@@ -594,7 +596,7 @@ class HaasEngine(_TranscribeDeadline):
             load_fn = load_fn or load_model
             transcribe_fn = transcribe_fn or transcribe
         self._transcribe_fn = transcribe_fn
-        print(
+        emit("normal",
             f"[stt] Haas-ja-v1.5 (ONNX int8/{mode}) を読み込み中 "
             f"(threads={self.threads})…",
             flush=True,
@@ -602,7 +604,7 @@ class HaasEngine(_TranscribeDeadline):
         t0 = time.monotonic()
         self._backend, self._tokenizer = load_fn(
             path, variant="int8", threads=self.threads)
-        print(
+        emit("normal",
             f"[stt] Haas-ja-v1.5読み込み完了 "
             f"({time.monotonic() - t0:.1f}秒、{mode})",
             flush=True,
@@ -619,13 +621,13 @@ class HaasEngine(_TranscribeDeadline):
             t0 = time.monotonic()
             self._transcribe_fn(
                 self._backend, self._tokenizer, audio, mode=self.mode)
-            print(
+            emit("normal",
                 f"[stt] Haasウォームアップ完了 "
                 f"({time.monotonic() - t0:.1f}秒)",
                 flush=True,
             )
         except Exception as e:  # noqa: BLE001 - ウォームアップ失敗で止めない
-            print(f"[stt] 警告: Haasウォームアップに失敗: {e!r}",
+            emit("quiet", f"[stt] 警告: Haasウォームアップに失敗: {e!r}",
                   flush=True)
 
     def transcribe(self, pcm: bytes) -> str:

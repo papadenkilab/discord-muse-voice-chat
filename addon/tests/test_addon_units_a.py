@@ -1622,3 +1622,49 @@ def test_transcript_post_success():
     assert got["text"] == "こんにちは。"
     assert got["stt_engine"] == "sensevoice"
     assert "42" in bot._session_utterance_ids
+
+
+def test_log_level_parsing_and_filtering(capsys):
+    import logging
+
+    import loglevel
+
+    assert loglevel.parse_log_level("quiet") == "quiet"
+    assert loglevel.parse_log_level(" VERBOSE ") == "verbose"
+    assert loglevel.parse_log_level("bogus") == "normal"
+    assert loglevel.parse_log_level("") == "normal"
+    assert loglevel.parse_log_level(None) == "normal"
+    try:
+        loglevel.set_log_level("quiet")
+        loglevel.emit("quiet", "warn-line")
+        loglevel.emit("normal", "normal-line")
+        loglevel.emit("verbose", "verbose-line")
+        out = capsys.readouterr().out
+        assert "warn-line" in out
+        assert "normal-line" not in out
+        assert "verbose-line" not in out
+        assert loglevel.library_log_level() == logging.WARNING
+
+        loglevel.set_log_level("normal")
+        loglevel.emit("normal", "normal-line")
+        loglevel.emit("verbose", "verbose-line")
+        out = capsys.readouterr().out
+        assert "normal-line" in out
+        assert "verbose-line" not in out
+        # normalではライブラリINFOを抑制する
+        assert loglevel.library_log_level() == logging.WARNING
+
+        loglevel.set_log_level("verbose")
+        loglevel.emit("verbose", "verbose-line")
+        assert "verbose-line" in capsys.readouterr().out
+        assert loglevel.library_log_level() == logging.INFO
+    finally:
+        loglevel.set_log_level("normal")
+
+
+def test_run_addon_log_level_env():
+    assert run_addon.options_to_env({})["LOG_LEVEL"] == "normal"
+    env = run_addon.options_to_env({"log_level": "quiet"})
+    assert env["LOG_LEVEL"] == "quiet"
+    env = run_addon.options_to_env({"log_level": "verbose"})
+    assert env["LOG_LEVEL"] == "verbose"

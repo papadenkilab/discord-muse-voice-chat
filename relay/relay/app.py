@@ -140,7 +140,11 @@ def main(argv: list[str] | None = None) -> int:
         stream=sys.stderr,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    logging.getLogger("discord.ext.voice_recv").setLevel(logging.INFO)
+    # LOG_LEVEL=quiet|normal|verbose (既定normal)。ライブラリINFOは
+    # verboseのときだけ出す
+    from . import loglevel
+
+    loglevel.configure_library_logging()
 
     from . import dave_patch
 

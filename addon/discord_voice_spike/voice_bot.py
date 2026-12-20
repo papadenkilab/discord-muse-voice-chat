@@ -40,7 +40,9 @@ import time
 from pathlib import Path
 
 import dave_patch
+import loglevel
 import stt
+from loglevel import emit
 import tts
 import voice_bridge
 from vad import BYTES_PER_SECOND, BargeInDetector, UtteranceSegmenter
@@ -50,8 +52,10 @@ logging.basicConfig(
     stream=sys.stderr,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
-# voice-recv の DEBUG はログが膨大になるため常駐では INFO に留める
-logging.getLogger("discord.ext.voice_recv").setLevel(logging.INFO)
+# ライブラリ (discord.py / voice_recv) の INFO は verbose のときだけ出す。
+# normal/quiet では extra keys 警告・RTCP通知・ハンドシェイク行を抑制し、
+# 切断などの WARNING 以上だけ残す (log_level 設定)
+loglevel.configure_library_logging()
 log = logging.getLogger("voice-bot")
 
 ACKS = ["はい、聞こえました。", "なるほど。", "了解です。", "うん、聞いてます。"]
@@ -273,7 +277,7 @@ def parse_allowed_user_ids(raw: str) -> set[int]:
             allowed.add(int(token))
         except ValueError:
             invalid = True
-            print(
+            emit("quiet",
                 "[voice-bot] 警告: allowed_user_ids の項目が数値ではありません"
                 " (無視します)",
                 flush=True,
@@ -499,7 +503,7 @@ class Config:
             or "worker"
         )
         if self.stt_location not in ("worker", "ha"):
-            print(
+            emit("quiet",
                 f"[voice-bot] stt_location='{self.stt_location}' は"
                 "不明な値です。worker として扱います",
                 flush=True,
@@ -552,6 +556,10 @@ class Config:
         # 話者名・文字起こし・返答文をログに出すのは明示有効化時のみ。
         # 既定はメタ情報 (秒数・文字数・ID) だけを出す
         self.debug_log_content = env_flag("DEBUG_LOG_CONTENT")
+        # ログ量 (quiet/normal/verbose)。実効レベルは loglevel 側で
+        # import 時に LOG_LEVEL から初期化済み
+        self.log_level = loglevel.parse_log_level(
+            os.environ.get("LOG_LEVEL", "normal"))
         # 割り込み発話対応は既定ON。明示的に無効値のときだけOFF
         self.barge_in_enabled = os.environ.get(
             "BARGE_IN_ENABLED", ""
@@ -561,7 +569,7 @@ class Config:
             os.environ.get("VAD_ENGINE", "silero").strip().lower() or "silero"
         )
         if self.vad_engine not in ("silero", "energy"):
-            print(
+            emit("quiet",
                 f"[voice-bot] vad_engine='{self.vad_engine}' は不明な値です。"
                 "silero として扱います",
                 flush=True,
@@ -609,21 +617,21 @@ class VoiceBot:
                 import silero_vad
 
                 silero_vad.load_silero_vad()  # 起動時に読めるか確認だけする
-                print(
+                emit("normal",
                     "[voice-bot] VAD: Silero"
                     f" (無音確定 {cfg.vad_silence}秒)",
                     flush=True,
                 )
             except Exception as e:  # noqa: BLE001 - VADで常駐を落とさない
                 self._silero_failed = True
-                print(
+                emit("quiet",
                     "[voice-bot] 警告: Silero VADを読み込めませんでした "
                     f"({type(e).__name__})。"
                     "エネルギーVADで続行します",
                     flush=True,
                 )
         else:
-            print(
+            emit("normal",
                 f"[voice-bot] VAD: エネルギー (無音確定 {cfg.vad_silence}秒)",
                 flush=True,
             )
@@ -796,7 +804,7 @@ class VoiceBot:
             vad = silero_vad.load_silero_vad(threshold=0.5)
         except Exception as e:  # noqa: BLE001
             self._silero_failed = True
-            print(
+            emit("quiet",
                 "[voice-bot] 警告: Silero VAD生成に失敗 "
                 f"({type(e).__name__})。エネルギーVADで続行します",
                 flush=True,
@@ -897,7 +905,7 @@ class VoiceBot:
             ):
                 self._enqueue(uid, utterance)
         if trigger:
-            print(
+            emit("normal",
                 "[voice-bot] 割り込み発話を検知しました。再生を停止します",
                 flush=True,
             )
@@ -914,7 +922,7 @@ class VoiceBot:
         try:
             self.queue.put_nowait((uid, pcm, time.monotonic()))
         except asyncio.QueueFull:
-            print(
+            emit("quiet",
                 "[voice-bot] 発話キューが満杯のため1件破棄しました",
                 flush=True,
             )
@@ -1021,7 +1029,7 @@ class VoiceBot:
             return
         discarded = self.discard_pending_replies()
         if discarded:
-            print(
+            emit("normal",
                 f"[voice-bot] 割り込みのため未再生の返答 {discarded} 件を"
                 "破棄しました",
                 flush=True,
@@ -1031,7 +1039,7 @@ class VoiceBot:
             try:
                 vc.stop()
             except Exception as e:  # noqa: BLE001
-                print(f"[voice-bot] 再生停止エラー: {e!r}", flush=True)
+                emit("quiet", f"[voice-bot] 再生停止エラー: {e!r}", flush=True)
 
     async def poll_loop(self) -> None:
         """パケットが止まった話者の発話を確定させる。
@@ -1055,7 +1063,7 @@ class VoiceBot:
                     try:
                         self.queue.put_nowait((uid, utterance, now))
                     except asyncio.QueueFull:
-                        print(
+                        emit("quiet",
                             "[voice-bot] 発話キューが満杯のため1件破棄しました",
                             flush=True,
                         )
@@ -1089,14 +1097,14 @@ class VoiceBot:
             # 話者名・ユーザーIDはログに出さない (APIへだけ送る。
             # IDはVMワーカーの許可リストID方式判定用)
             if self.cfg.debug_log_content:
-                print(f"[voice-bot] (debug) 話者: {name} (id={uid})", flush=True)
+                emit("verbose", f"[voice-bot] (debug) 話者: {name} (id={uid})", flush=True)
             if (getattr(self.cfg, "stt_location", "worker") == "ha"
                     and self.engine is not None
                     and not self._transcript_rejected):
                 await self.post_transcript_utterance(
                     name, pcm, seconds, ended_at, user_id=uid)
                 return
-            print(f"[voice-bot] {seconds:.1f}秒の発話 → voice_bridgeへ送信", flush=True)
+            emit("verbose", f"[voice-bot] {seconds:.1f}秒の発話 → voice_bridgeへ送信", flush=True)
             await self.post_audio(name, pcm, seconds, user_id=uid)
             return
         # 文字起こしが固まっても常駐を止めないよう期限を課す
@@ -1106,7 +1114,7 @@ class VoiceBot:
             timeout=getattr(stt, "transcribe_timeout_for", lambda _n: 180)(
                 len(pcm)) + 30)
         t_transcribed = time.monotonic()
-        print(
+        emit("normal",
             f"[voice-bot] {seconds:.1f}秒の発話を文字起こし "
             f"({self.engine.name} {t_transcribed - ended_at:.1f}秒、"
             f"{len(text or '')}文字)",
@@ -1115,16 +1123,16 @@ class VoiceBot:
         if not text:
             return
         if self.cfg.debug_log_content:
-            print(f"[voice-bot] (debug) 文字起こし: 「{text}」", flush=True)
+            emit("verbose", f"[voice-bot] (debug) 文字起こし: 「{text}」", flush=True)
 
         if self.cfg.echo_transcript:
             reply = f"「{text[:100]}」と聞こえました。"
         else:
             reply = next(self.ack_cycle)
         if self.cfg.debug_log_content:
-            print(f"[voice-bot] (debug) 返答: 「{reply}」", flush=True)
+            emit("verbose", f"[voice-bot] (debug) 返答: 「{reply}」", flush=True)
         await self.speak(reply)
-        print(
+        emit("verbose",
             f"[voice-bot] 返答再生開始まで発話終了から "
             f"{time.monotonic() - ended_at:.1f}秒",
             flush=True,
@@ -1222,7 +1230,7 @@ class VoiceBot:
                 if attempt >= POST_ATTEMPTS or (
                         retryable is not None and not retryable(e)):
                     raise
-                print(
+                emit("quiet",
                     f"[voice-bot] {description}に失敗 ({attempt}/{POST_ATTEMPTS}): {e}。"
                     f"{delay:.0f}秒後に再試行します",
                     flush=True,
@@ -1249,7 +1257,7 @@ class VoiceBot:
                 timeout=getattr(stt, "transcribe_timeout_for",
                                 lambda _n: 180)(len(pcm)) + 30)
         except Exception as e:  # noqa: BLE001
-            print(
+            emit("quiet",
                 f"[voice-bot] 宅内文字起こしに失敗しました ({e!r})。"
                 "音声送信へフォールバックします",
                 flush=True)
@@ -1257,12 +1265,12 @@ class VoiceBot:
             return
         stt_sec = time.monotonic() - ended_at
         text = (text or "").strip()
-        print(
+        emit("normal",
             f"[voice-bot] {seconds:.1f}秒の発話を宅内文字起こし "
             f"({self.engine.name} {stt_sec:.1f}秒、{len(text)}文字)",
             flush=True)
         if self.cfg.debug_log_content:
-            print(f"[voice-bot] (debug) 文字起こし: 「{text}」", flush=True)
+            emit("verbose", f"[voice-bot] (debug) 文字起こし: 「{text}」", flush=True)
         if not text:
             return
         client_id = uuid.uuid4().hex
@@ -1277,7 +1285,7 @@ class VoiceBot:
         except Exception as e:  # noqa: BLE001
             if is_http_status(e, 400):
                 self._transcript_rejected = True
-                print(
+                emit("quiet",
                     "[voice-bot] transcript発話がHTTP 400で拒否され"
                     "ました。統合 voice_bridge が旧版 (0.1.3未満) の"
                     "可能性があります。統合を0.1.3以上へ更新して"
@@ -1286,14 +1294,14 @@ class VoiceBot:
                     "音声で送信します",
                     flush=True)
             else:
-                print(
+                emit("quiet",
                     f"[voice-bot] transcript送信エラー: {e}。"
                     "音声送信へフォールバックします",
                     flush=True)
             await self.post_audio(name, pcm, seconds, user_id=user_id)
             return
         self._note_utterance_posted(utterance_id)
-        print(
+        emit("normal",
             f"[voice-bot] transcriptを送信しました "
             f"(id={utterance_id}, {self.engine.name}、"
             f"文字起こし{stt_sec:.1f}秒)",
@@ -1316,7 +1324,7 @@ class VoiceBot:
             if opus is not None:
                 audio, filename = opus, "utterance.opus"
             elif utterance_format == "opus":
-                print("[voice-bot] opus圧縮できないためwavで送信します",
+                emit("normal", "[voice-bot] opus圧縮できないためwavで送信します",
                       flush=True)
         client_id = uuid.uuid4().hex
         try:
@@ -1342,7 +1350,7 @@ class VoiceBot:
                 # 登録されていた場合に冪等キーで弾かれないため)。
                 # 以後の発話は最初からwavにする (毎回400を踏まない)。
                 self._opus_utterance_rejected = True
-                print(
+                emit("quiet",
                     "[voice-bot] opus発話がHTTP 400で拒否されました。"
                     "統合 voice_bridge が旧版 (0.1.1未満) の可能性が"
                     "あります。統合を0.1.1以上へ更新してください"
@@ -1359,16 +1367,16 @@ class VoiceBot:
                     ),
                 )
                 self._note_utterance_posted(utterance_id)
-                print(f"[voice-bot] 発話を送信しました (id={utterance_id}, "
+                emit("quiet", f"[voice-bot] 発話を送信しました (id={utterance_id}, "
                       f"wav {len(audio) / 1024:.1f}KB, "
                       "opus拒否のためフォールバック)", flush=True)
                 return
             self._note_utterance_posted(utterance_id)
-            print(f"[voice-bot] 発話を送信しました (id={utterance_id}, "
+            emit("normal", f"[voice-bot] 発話を送信しました (id={utterance_id}, "
                   f"{filename.rsplit('.', 1)[-1]} "
                   f"{len(audio) / 1024:.1f}KB)", flush=True)
         except Exception as e:  # noqa: BLE001 - 失敗しても常駐は落とさない
-            print(f"[voice-bot] 発話送信エラー (voice_bridge): {e}", flush=True)
+            emit("quiet", f"[voice-bot] 発話送信エラー (voice_bridge): {e}", flush=True)
 
     async def post_bridge_event(self, event_type: str,
                                 names: list[str] | None = None,
@@ -1397,10 +1405,10 @@ class VoiceBot:
                     event_type, payload, client_id=client_id
                 ),
             )
-            print(f"[voice-bot] {label}イベントを送信しました", flush=True)
+            emit("verbose", f"[voice-bot] {label}イベントを送信しました", flush=True)
             return True
         except Exception as e:  # noqa: BLE001
-            print(
+            emit("quiet",
                 f"[voice-bot] {label}イベント送信エラー (voice_bridge): {e}",
                 flush=True,
             )
@@ -1415,11 +1423,11 @@ class VoiceBot:
 
     async def speak(self, text: str) -> None:
         if self.vc is None or not self.vc.is_connected():
-            print("[voice-bot] VC未接続のため読み上げを省略します", flush=True)
+            emit("quiet", "[voice-bot] VC未接続のため読み上げを省略します", flush=True)
             return
         t0 = time.monotonic()
         path = await asyncio.to_thread(self.tts_engine.synthesize, text)
-        print(
+        emit("normal",
             f"[voice-bot] {self.tts_engine.name} 合成 {time.monotonic() - t0:.1f}秒",
             flush=True,
         )
@@ -1434,7 +1442,7 @@ class VoiceBot:
     async def _play_path_locked(self, path: Path) -> None:
 
         if self.vc is None or not self.vc.is_connected():
-            print("[voice-bot] VC未接続のため再生を省略します", flush=True)
+            emit("quiet", "[voice-bot] VC未接続のため再生を省略します", flush=True)
             path.unlink(missing_ok=True)
             return
         done = asyncio.Event()
@@ -1460,7 +1468,7 @@ class VoiceBot:
                 if not vc.is_connected():
                     # 切断で完了コールバックが来ないまま再生タスクが
                     # 長時間塞がらないようにする (再参加後の返答を守る)
-                    print(
+                    emit("quiet",
                         "[voice-bot] 再生中にVCが切断されたため"
                         "再生を中止します",
                         flush=True,
@@ -1468,7 +1476,7 @@ class VoiceBot:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    print(
+                    emit("quiet",
                         "[voice-bot] 再生がタイムアウトしたため停止します",
                         flush=True,
                     )
@@ -1486,7 +1494,7 @@ class VoiceBot:
                 # reprだけでは原因が分からなかった (NotImplementedError
                 # の発生箇所が追えなかった) ためトレースバックを出す。
                 # 音声・発話内容は含まない。
-                print(
+                emit("quiet",
                     "[voice-bot] 再生エラー:\n"
                     + "".join(traceback.format_exception(play_error[0])),
                     flush=True,
@@ -1551,7 +1559,7 @@ class VoiceBot:
                         # 不在中にストアが作り直されIDが巻き戻った。
                         # 旧IDの処理済み/破棄済み記憶で新しい挨拶等を
                         # 飛ばさないよう捨てる
-                        print(
+                        emit("verbose",
                             "[voice-bot] 返答IDの巻き戻りを検知。"
                             f"{self._reply_id_high_water} -> {latest}",
                             flush=True,
@@ -1562,7 +1570,7 @@ class VoiceBot:
                         self.last_reply_id)
                     if self._cursor_ready_event is not None:
                         self._cursor_ready_event.set()
-                    print(
+                    emit("verbose",
                         f"[voice-bot] voice_bridge 接続OK (最新reply id={self.last_reply_id})",
                         flush=True,
                     )
@@ -1575,7 +1583,7 @@ class VoiceBot:
                         after_int = self._reply_id_int(after)
                         if latest_int is not None and after_int is not None \
                                 and latest_int < after_int:
-                            print(
+                            emit("verbose",
                                 "[voice-bot] 返答IDの巻き戻りを検知。"
                                 f"{after} -> {latest}",
                                 flush=True,
@@ -1608,7 +1616,7 @@ class VoiceBot:
                             # 取り直す (処理済みにして消さない)。退出時は
                             # 世代とカーソルがリセットされるため再入室後に
                             # 取り直して再生することはない
-                            print(
+                            emit("verbose",
                                 "[voice-bot] 返答キューが満杯のため残りは次回取得します",
                                 flush=True,
                             )
@@ -1629,7 +1637,7 @@ class VoiceBot:
                 now = time.monotonic()
                 if now - getattr(self, "_last_poll_error_log", 0) >= 60:
                     self._last_poll_error_log = now
-                    print(
+                    emit("quiet",
                         f"[voice-bot] voice_bridge ポーリングエラー: {e}",
                         flush=True,
                     )
@@ -1672,7 +1680,7 @@ class VoiceBot:
                 task.cancel()
                 self._stale_reply_tasks.add(task)
                 task.add_done_callback(self._stale_reply_tasks.discard)
-            print("[voice-bot] 警告: 旧返答タスクの終了待ちが"
+            emit("quiet", "[voice-bot] 警告: 旧返答タスクの終了待ちが"
                   f"{timeout:.0f}秒を超えました", flush=True)
 
     async def start_reply_tasks(self, *, reset_cursor: bool = True) -> None:
@@ -1744,14 +1752,14 @@ class VoiceBot:
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout)
         except TimeoutError:
-            print("[voice-bot] 返答カーソルの初回取得が"
+            emit("verbose", "[voice-bot] 返答カーソルの初回取得が"
                   f"{timeout:.0f}秒以内に終わらなかったため、"
                   "参加イベントを先に送ります", flush=True)
 
     async def ensure_reply_tasks(self) -> None:
         """参加中に返答タスクが死んでいたらカーソル保持で再起動する。"""
         if self._hybrid_joined and not self._reply_tasks_alive():
-            print(
+            emit("quiet",
                 "[voice-bot] 返答タスクの停止を検知。再起動します",
                 flush=True,
             )
@@ -1832,7 +1840,7 @@ class VoiceBot:
                         self.processed_reply_ids.add(rid)
                         continue
                     if self.tts_engine is None:
-                        print("[voice-bot] text返答を受信しましたが"
+                        emit("quiet", "[voice-bot] text返答を受信しましたが"
                               "宅内TTSが未設定です。tts_engine=chibi に"
                               "するか、ワーカー reply_delivery=audio に"
                               "してください", flush=True)
@@ -1841,7 +1849,7 @@ class VoiceBot:
                     t0 = time.monotonic()
                     path = await asyncio.to_thread(
                         self.tts_engine.synthesize, text)
-                    print(f"[voice-bot] chibi合成 {len(text)}文字 "
+                    emit("normal", f"[voice-bot] chibi合成 {len(text)}文字 "
                           f"{time.monotonic() - t0:.2f}秒 (id={reply['id']})",
                           flush=True)
                     if self._is_stale_generation(generation) \
@@ -1878,7 +1886,7 @@ class VoiceBot:
                 # 再試行しても取れなかった返答は、ここで初めて諦めて
                 # 処理済みにする (無限に取り直して順序を止めない)
                 self.processed_reply_ids.add(rid)
-                print(f"[voice-bot] 返答の取得/宅内合成エラー: {e}", flush=True)
+                emit("quiet", f"[voice-bot] 返答の取得/宅内合成エラー: {e}", flush=True)
             finally:
                 if not requeued:
                     self._inflight_reply_ids.discard(rid)
@@ -1925,7 +1933,7 @@ class VoiceBot:
                     continue
                 self._current_reply = reply
                 # 返答文はログに出さない
-                print(
+                emit("normal",
                     f"[voice-bot] 返答を再生します (id={reply['id']})",
                     flush=True,
                 )
@@ -1934,7 +1942,7 @@ class VoiceBot:
                 Path(path).unlink(missing_ok=True)
                 raise
             except Exception as e:  # noqa: BLE001
-                print(f"[voice-bot] 返答音声の再生エラー: {e}", flush=True)
+                emit("quiet", f"[voice-bot] 返答音声の再生エラー: {e}", flush=True)
                 Path(path).unlink(missing_ok=True)
             finally:
                 if self._current_reply is reply:
@@ -1951,10 +1959,10 @@ class VoiceBot:
         ha_stt = (self.cfg.mode == "hybrid"
                   and getattr(self.cfg, "stt_location", "worker") == "ha")
         if self.cfg.mode == "hybrid" and not ha_stt:
-            print("[voice-bot] hybridモード: 宅内STTは使いません (VM側で文字起こし)", flush=True)
+            emit("normal", "[voice-bot] hybridモード: 宅内STTは使いません (VM側で文字起こし)", flush=True)
         else:
           if ha_stt:
-            print(
+            emit("normal",
                 "[voice-bot] hybridモード: 宅内で文字起こしします "
                 f"(stt_engine={self.cfg.stt_engine}、transcript送信。"
                 "ワーカー stt_location=ha 推奨)",
@@ -1974,23 +1982,23 @@ class VoiceBot:
           except Exception as e:  # noqa: BLE001
             if ha_stt:
                 # 宅内STTが使えなくても会話は止めない: 音声送信へ倒す
-                print(
+                emit("quiet",
                     f"[voice-bot] 宅内文字起こしエンジンの準備に"
                     f"失敗しました: {e}。音声送信 (ワーカー側"
                     "文字起こし) へフォールバックします",
                     flush=True)
                 self.engine = None
             else:
-                print(f"[voice-bot] 文字起こしエンジンの準備に失敗しました: {e}", flush=True)
+                emit("quiet", f"[voice-bot] 文字起こしエンジンの準備に失敗しました: {e}", flush=True)
                 return 1
         if self.cfg.mode == "hybrid" and self.cfg.tts_engine != "chibi":
-            print("[voice-bot] hybridモード: 宅内TTSは使いません (VM側で合成)。""ワーカーの reply_delivery は既定で text のため、このままではtext返答を再生できません。""tts_engine=chibi にするか、ワーカーを reply_delivery=audio にしてください", flush=True)
+            emit("normal", "[voice-bot] hybridモード: 宅内TTSは使いません (VM側で合成)。""ワーカーの reply_delivery は既定で text のため、このままではtext返答を再生できません。""tts_engine=chibi にするか、ワーカーを reply_delivery=audio にしてください", flush=True)
         else:
             # hybrid+chibi: ワーカーのtext返答を宅内で合成する
             # (ワーカー側 reply_delivery=text が必要。音声返答が
             # 届いた場合はそのまま再生するので混在も可)
             if self.cfg.mode == "hybrid":
-                print("[voice-bot] hybridモード: chibi-ttsで宅内合成します "
+                emit("normal", "[voice-bot] hybridモード: chibi-ttsで宅内合成します "
                       "(text返答用。ワーカー reply_delivery=text)", flush=True)
             try:
                   self.tts_engine = await asyncio.to_thread(
@@ -2004,7 +2012,7 @@ class VoiceBot:
                       self.cfg.chibi_voice,
                   )
             except Exception as e:  # noqa: BLE001 - 原因を出して止める (自動切替なし)
-                  print(f"[voice-bot] 読み上げエンジンの準備に失敗しました: {e}", flush=True)
+                  emit("quiet", f"[voice-bot] 読み上げエンジンの準備に失敗しました: {e}", flush=True)
                   return 1
 
         intents = discord.Intents.default()
@@ -2043,7 +2051,7 @@ class VoiceBot:
         async def fatal_channel_type(channel) -> None:
             """チャンネル種別違いは設定ミスなので、無反応で常駐せず
             明示エラーでプロセスを終了させる。"""
-            print(
+            emit("quiet",
                 f"[voice-bot] エラー: チャンネル {bot.cfg.voice_channel_id} は"
                 f"ボイスチャンネルではありません ({type(channel).__name__})。"
                 "voice_channel_id の設定を確認してください。終了します",
@@ -2076,7 +2084,7 @@ class VoiceBot:
                         raise
                     bot._listening = True
                     guard.note_connected(time.monotonic())
-                    print(
+                    emit("quiet",
                         "[voice-bot] 対象VCに参加しました。"
                         "話しかけてください"
                         + (f" (#{channel.name})"
@@ -2097,7 +2105,7 @@ class VoiceBot:
                     now = time.monotonic()
                     lifetime = guard.connection_lifetime(now)
                     delay = guard.note_disconnect(now)
-                    print(
+                    emit("quiet",
                         "[voice-bot] VCから切断されました "
                         f"(接続 {lifetime or 0:.0f}秒, "
                         f"{voice_diagnostics(bot.vc)})。"
@@ -2108,7 +2116,7 @@ class VoiceBot:
                     raise
                 except Exception as e:  # noqa: BLE001
                     delay = guard.note_join_failure(time.monotonic())
-                    print(
+                    emit("quiet",
                         f"[voice-bot] 接続エラー: {e!r}。"
                         f"{delay:.0f}秒後に再試行します",
                         flush=True,
@@ -2146,7 +2154,7 @@ class VoiceBot:
                     try:
                         await vc.disconnect()
                     except Exception as e:  # noqa: BLE001
-                        print(f"[voice-bot] VC退出エラー: {e!r}", flush=True)
+                        emit("quiet", f"[voice-bot] VC退出エラー: {e!r}", flush=True)
                 if post_left and (was_joined or bot._left_pending
                                   or bot._reconnect_guard.session_open):
                     if await bot.post_left_event():
@@ -2201,7 +2209,7 @@ class VoiceBot:
                         # 全員退出→再入室が再判定より速かった。退出と
                         # して未再生返答を破棄し、次周期で新規参加する
                         # (セッション継続扱いで前の回答を再生しない)
-                        print(
+                        emit("quiet",
                             "[voice-bot] 全員退出後の再入室を検知したため、"
                             "退出してから参加し直します",
                             flush=True,
@@ -2213,7 +2221,7 @@ class VoiceBot:
                         bot._saw_empty = False
                     if bot._hybrid_joined and not connected and humans == 0:
                         # 切断されたまま全員退出していた場合の後始末
-                        print(
+                        emit("quiet",
                             "[voice-bot] VC切断中に全員退出したため待機に戻ります",
                             flush=True,
                         )
@@ -2227,7 +2235,7 @@ class VoiceBot:
                         # カーソルを保持したまま再参加を待つ
                         lifetime = guard.connection_lifetime(now)
                         delay = guard.note_disconnect(now)
-                        print(
+                        emit("quiet",
                             "[voice-bot] VCから切断されました "
                             f"(接続 {lifetime or 0:.0f}秒, "
                             f"{voice_diagnostics(bot.vc)})。"
@@ -2244,7 +2252,7 @@ class VoiceBot:
                     if pending_transient and guard.transient_expired(now):
                         # 再参加できない状態が長引いたらセッションを
                         # 諦めて left を送る (参加中のまま固まらない)
-                        print(
+                        emit("quiet",
                             "[voice-bot] 再参加できない状態が"
                             f"{ReconnectGuard.TRANSIENT_GIVE_UP_SECONDS:.0f}秒"
                             "続いたため、退出イベントを送って待機に戻ります",
@@ -2282,7 +2290,7 @@ class VoiceBot:
                         pending_transient = False
                         retry_not_before = 0.0
                         guard.note_connected(time.monotonic())
-                        print(
+                        emit("quiet",
                             "[voice-bot] 対象VCにメンバーを検知して"
                             "参加しました。話しかけてください"
                             + (f" (#{channel.name})"
@@ -2299,7 +2307,7 @@ class VoiceBot:
                         if reason is not None:
                             guard.note_joined_suppressed(time.monotonic())
                             bot._left_pending = True
-                            print(
+                            emit("verbose",
                                 "[voice-bot] 参加イベント (joined) の送信を"
                                 f"抑制しました ({reason})。挨拶は繰り返しません",
                                 flush=True)
@@ -2321,7 +2329,7 @@ class VoiceBot:
                                     )):
                                 guard.note_joined_posted(time.monotonic())
                     elif action == "leave":
-                        print(
+                        emit("quiet",
                             "[voice-bot] 全員退出したためVCから退出します",
                             flush=True,
                         )
@@ -2330,7 +2338,7 @@ class VoiceBot:
                         retry_not_before = 0.0
                     elif humans == 0 and not announced_waiting:
                         announced_waiting = True
-                        print(
+                        emit("quiet",
                             "[voice-bot] 対象VCは無人のため待機中です"
                             " (メンバーが入ったら参加します)"
                             + (f" (#{channel.name})"
@@ -2351,7 +2359,7 @@ class VoiceBot:
                     now = time.monotonic()
                     delay = guard.note_join_failure(now)
                     retry_not_before = now + delay
-                    print(
+                    emit("quiet",
                         f"[voice-bot] hybrid接続エラー: {e!r}。"
                         f"{delay:.0f}秒後に再試行します",
                         flush=True,
@@ -2400,7 +2408,7 @@ class VoiceBot:
 
         @client.event
         async def on_ready() -> None:
-            print(
+            emit("quiet",
                 "[voice-bot] ログインしました"
                 + (f": {client.user}" if bot.cfg.debug_log_content else ""),
                 flush=True,
@@ -2441,11 +2449,11 @@ class VoiceBot:
 
         async def wait_stop() -> None:
             await stop.wait()
-            print("[voice-bot] 終了シグナルを受けました。退出します", flush=True)
+            emit("quiet", "[voice-bot] 終了シグナルを受けました。退出します", flush=True)
             try:
                 await asyncio.wait_for(shutdown(), timeout=30)
             except TimeoutError:
-                print("[voice-bot] 終了処理がタイムアウトしました", flush=True)
+                emit("quiet", "[voice-bot] 終了処理がタイムアウトしました", flush=True)
             await client.close()
 
         stop_task = asyncio.create_task(wait_stop())
@@ -2457,7 +2465,7 @@ class VoiceBot:
                 await asyncio.to_thread(bot.tts_engine.close)
                 bot.tts_engine = None
             await bot.bridge.close()
-        print(
+        emit("quiet",
             f"[voice-bot] 終了しました (DAVE復号失敗 合計 {dave_patch.fail_count} 回)",
             flush=True,
         )
@@ -2471,29 +2479,29 @@ def main() -> int:
     for secret in ("DISCORD_BOT_TOKEN", "SUPERVISOR_TOKEN"):
         os.environ.pop(secret, None)
     if set(cfg.allowed_user_ids) == set(ALLOWED_FAIL_CLOSED):
-        print(
+        emit("quiet",
             "[voice-bot] エラー: allowed_user_ids に有効なユーザーIDが"
             "ありません。全員許可にはせず、全員の発話を無視します"
             " (fail-close)。ID (数値) を確認してください",
             flush=True,
         )
     elif cfg.allowed_user_ids:
-        print(
+        emit("normal",
             f"[voice-bot] 発話者許可リスト有効 ({len(cfg.allowed_user_ids)}人。"
             "他Bot・許可外の発話は無視します)",
             flush=True,
         )
     else:
-        print(
+        emit("quiet",
             "[voice-bot] 警告: allowed_user_ids 未設定のため、VCに入れる"
             "全員 (他Bot除く) の発話を処理します",
             flush=True,
         )
     if cfg.mode not in ("conversation", "hybrid"):
-        print(f"[voice-bot] MODE={cfg.mode} は未対応です (conversation|hybrid)")
+        emit("normal", f"[voice-bot] MODE={cfg.mode} は未対応です (conversation|hybrid)")
         return 2
     if cfg.mode == "hybrid" and not cfg.supervisor_token:
-        print(
+        emit("quiet",
             "[voice-bot] 警告: SUPERVISOR_TOKEN が未設定です。"
             "config.yaml の homeassistant_api: true とアドオン再ビルドを確認してください"
             " (voice_bridgeへ接続できませんが常駐は続けます)"
@@ -2504,7 +2512,7 @@ def main() -> int:
     if not cfg.voice_channel_id:
         missing.append("VOICE_CHANNEL_ID")
     if missing:
-        print(
+        emit("quiet",
             "[voice-bot] 環境変数が未設定です: "
             + ", ".join(missing)
             + "\nアドオンの設定タブで入力して再起動してください"
@@ -2513,21 +2521,21 @@ def main() -> int:
         return 2
     problems = dave_patch.check_patch_prerequisites()
     if problems:
-        print("[voice-bot] 内部APIチェックに失敗しました。requirements.txt の版で入れてください:")
+        emit("quiet", "[voice-bot] 内部APIチェックに失敗しました。requirements.txt の版で入れてください:")
         for p in problems:
-            print(f"  - {p}")
+            emit("normal", f"  - {p}")
         return 2
     dave_patch.apply_dave_patch()
     try:
         int(cfg.voice_channel_id)
     except ValueError:
-        print("[voice-bot] チャンネルIDが数値ではありません。設定を確認してください")
+        emit("quiet", "[voice-bot] チャンネルIDが数値ではありません。設定を確認してください")
         return 2
 
     try:
         return asyncio.run(VoiceBot(cfg).run())
     except KeyboardInterrupt:
-        print("[voice-bot] 中断しました")
+        emit("quiet", "[voice-bot] 中断しました")
         return 130
 
 
