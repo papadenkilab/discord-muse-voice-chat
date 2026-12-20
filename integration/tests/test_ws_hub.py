@@ -15,6 +15,7 @@ ws_hub = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ws_hub)
 RateLimiter = ws_hub.RateLimiter
 WsHub = ws_hub.WsHub
+WsTokenIssuer = ws_hub.WsTokenIssuer
 store_item_frame = ws_hub.store_item_frame
 validate_worker_frame = ws_hub.validate_worker_frame
 
@@ -86,6 +87,27 @@ def test_hub_broadcast_and_dead_socket_drop():
         assert await hub.broadcast_store_item("replies", {"id": "2"}) == 0
 
     asyncio.run(scenario())
+
+
+def test_ws_token_issue_verify_single_use_and_expiry():
+    now = [1000.0]
+    issuer = WsTokenIssuer(ttl=60, clock=lambda: now[0])
+    token = issuer.issue()
+    assert token and len(token) >= 16
+    assert issuer.verify("wrong-token-value-0123456789") is False
+    assert issuer.verify(token) is True
+    assert issuer.verify(token) is False  # single use
+    token2 = issuer.issue()
+    now[0] += 61
+    assert issuer.verify(token2) is False  # expired
+    assert issuer.verify("") is False
+    assert issuer.verify(None) is False
+
+
+def test_ws_token_issue_rate_limit():
+    issuer = WsTokenIssuer(max_issue_per_minute=3, clock=lambda: 0.0)
+    assert [issuer.issue() is not None for _ in range(4)] == \
+        [True, True, True, False]
 
 
 if __name__ == "__main__":

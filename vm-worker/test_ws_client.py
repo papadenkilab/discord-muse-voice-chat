@@ -194,6 +194,50 @@ def test_client_connect_push_send_reconnect():
         server.stop()
 
 
+def test_client_token_provider_fetched_per_connect():
+    # 実HAトークンを持たない環境: 接続のたびに短命トークンを取得する
+    server = FakeServer()
+    server.start()
+    issued = []
+
+    def provider():
+        issued.append(f"short-lived-{len(issued) + 1}")
+        return issued[-1]
+
+    frames = []
+    client = ws_client.WsBridgeClient(
+        f"ws://127.0.0.1:{server.port}/api/voice_bridge/ws",
+        "", on_frame=frames.append, log=lambda *a: None,
+        reconnect_initial=0.1, reconnect_max=0.2, ping_interval=30,
+        token_provider=provider)
+    try:
+        client.start()
+        assert wait_for(lambda: client.connected)
+        assert "Authorization: Bearer short-lived-1" in server.headers
+        assert client.send({
+            "v": 1, "type": "reply_sentence", "id": "k1",
+            "in_reply_to": "4", "text": "返答です。",
+            "idempotency_key": "k1"})
+        # 切断後の再接続では新しいトークンを取得し直す
+        assert wait_for(lambda: server.connections >= 2)
+        assert wait_for(
+            lambda: "Bearer short-lived-2" in server.headers)
+    finally:
+        client.stop()
+        server.stop()
+
+
+def test_client_requires_token_or_provider():
+    try:
+        ws_client.WsBridgeClient(
+            "wss://ha.example.com/api/voice_bridge/ws", "",
+            on_frame=lambda f: None)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("token無しはValueErrorになるはず")
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]

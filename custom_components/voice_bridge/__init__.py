@@ -22,6 +22,11 @@ nothing is posted to a Discord text channel):
   POST /api/voice_bridge/event           JSON {"type": "joined", ...}
   GET  /api/voice_bridge/events?after=<id>
   GET  /api/voice_bridge/health
+  POST /api/voice_bridge/ws_token        short-lived single-use WS
+                                         handshake token (for workers
+                                         without a real HA token)
+  GET  /api/voice_bridge/ws              worker WebSocket (admin HA
+                                         token or ws_token)
 
 All views require an *admin* Home Assistant account
 (requires_auth=True + requires_admin=True): utterance audio is private
@@ -64,7 +69,13 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.http import HomeAssistantView
 
 from .const import DOMAIN
-from .ws_hub import MAX_FRAME_BYTES, RateLimiter, WsHub, validate_worker_frame
+from .ws_hub import (
+    MAX_FRAME_BYTES,
+    RateLimiter,
+    WsHub,
+    WsTokenIssuer,
+    validate_worker_frame,
+)
 from .storage import (
     MAX_EVENT_BYTES,
     MAX_FILE_BYTES,
@@ -88,6 +99,7 @@ _LOGGER = logging.getLogger(__name__)
 # the store and every view answers 503 until the entry is loaded again.
 _VIEWS_REGISTERED = f"{DOMAIN}_views_registered"
 _WS_HUB = f"{DOMAIN}_ws_hub"
+_WS_TOKEN_ISSUER = f"{DOMAIN}_ws_token_issuer"
 _MAX_FIELDS = 16
 _MAX_FIELD_BYTES = 8192
 
@@ -110,6 +122,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             EventView(hass),
             EventsView(hass),
             WebSocketView(hass),
+            WsTokenView(hass),
         ):
             hass.http.register_view(view)
     return True
@@ -172,6 +185,14 @@ class _BaseView(HomeAssistantView):
             text='{"error": "voice_bridge is not loaded"}',
             content_type="application/json",
         )
+
+    @property
+    def ws_token_issuer(self) -> WsTokenIssuer:
+        issuer = self._hass.data.get(_WS_TOKEN_ISSUER)
+        if issuer is None:
+            issuer = WsTokenIssuer()
+            self._hass.data[_WS_TOKEN_ISSUER] = issuer
+        return issuer
 
     @property
     def hub(self) -> WsHub:
@@ -575,19 +596,66 @@ class EventView(_BaseView):
         )
 
 
+class WsTokenView(_BaseView):
+    """Issue a short-lived single-use WS handshake token.
+
+    Authenticated like every other view (admin HA token; a Muse
+    dynamic_credentials surrogate is swapped for the real token by
+    the egress proxy on this https request, so the worker itself
+    never holds it).  The worker then presents the issued token in
+    the wss handshake ``Authorization: Bearer`` header.
+    """
+
+    url = "/api/voice_bridge/ws_token"
+    name = "api:voice_bridge:ws_token"
+
+    async def post(self, request: web.Request) -> web.Response:
+        # 503 when the integration is not loaded (store property).
+        _ = self.store
+        issuer = self.ws_token_issuer
+        token = issuer.issue()
+        if token is None:
+            return web.json_response(
+                {"error": "ws token issuance rate limited"}, status=429)
+        return web.json_response(
+            {"token": token, "expires_in": int(issuer.ttl),
+             "ws_path": "/api/voice_bridge/ws"})
+
+
 class WebSocketView(_BaseView):
     """Worker WebSocket endpoint: wss://<ha>/api/voice_bridge/ws.
 
-    HA auth (admin long-lived Bearer token, same as the REST API)
-    authenticates the handshake; TLS comes from HA's https setup.
-    The worker connects out to HA -- no port is opened on the worker
-    and the add-on hop stays supervisor HTTP + long-poll.
+    TLS comes from HA's https setup.  The worker connects out to
+    HA -- no port is opened on the worker and the add-on hop stays
+    supervisor HTTP + long-poll.
+
+    Auth is checked manually (``requires_auth = False``) because
+    two credentials are accepted: an admin HA long-lived Bearer
+    token (HA auth middleware populates ``hass_user``), or a
+    short-lived single-use token from ``POST .../ws_token`` for
+    workers that hold no real HA token (surrogate environments).
+    Anything else gets 401 before the upgrade.
     """
 
     url = "/api/voice_bridge/ws"
     name = "api:voice_bridge:ws"
+    requires_auth = False
+    requires_admin = False
+
+    def _authorized(self, request: web.Request) -> bool:
+        user = request.get("hass_user")
+        if user is not None and getattr(user, "is_admin", False):
+            return True
+        header = request.headers.get("Authorization", "")
+        if header.startswith("Bearer "):
+            return self.ws_token_issuer.verify(header[7:].strip())
+        return False
 
     async def get(self, request: web.Request) -> web.WebSocketResponse:
+        if not self._authorized(request):
+            raise web.HTTPUnauthorized(
+                text='{"error": "unauthorized"}',
+                content_type="application/json")
         store = self.store  # 503 when the integration is not loaded
         ws = web.WebSocketResponse(
             heartbeat=30.0, max_msg_size=MAX_FRAME_BYTES)

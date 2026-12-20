@@ -154,7 +154,19 @@ class HeardTracker:
 
     in_reply_to ごとに、最後まで再生できた reply id と文を保持する。
     割り込み時は snapshot() を heard イベントとしてワーカーへ送る。
+
+    割り込みは再生中の文の途中で起きるのが普通で、その文は
+    「最後まで再生」にならない。完了文だけ数えると、1文目で
+    割り込まれた場合に聞かれた分が0文字になってしまうため、
+    snapshot() は再生中だった文も、一定時間以上再生されていれば
+    聞かれた分に含める (partial_reply_id として区別する)。
     """
+
+    # 再生中だった文を「聞かれた」とみなす最低再生時間 (秒)。
+    # cancel判定までに duck 期間 (既定0.8秒) があるため、通常は
+    # これを超える。再生開始直後の誤検知では含めない。
+    PARTIAL_MIN_SECONDS = 0.5
+    MAX_GROUPS = 32
 
     def __init__(self) -> None:
         self._heard: dict[str, dict] = {}
@@ -162,23 +174,64 @@ class HeardTracker:
     def note_played(self, reply: dict) -> None:
         key = str(reply.get("in_reply_to") or "")
         if not key:
-            return
+            # in_reply_to 無し返答も捨てない (直近グループとして残す)
+            key = f"reply:{reply.get('id')}"
         entry = self._heard.setdefault(
             key, {"in_reply_to": reply.get("in_reply_to"),
                   "heard_reply_ids": [], "heard_text": ""})
+        if reply.get("id") in entry["heard_reply_ids"]:
+            return  # 二重記録防止
         entry["heard_reply_ids"].append(reply.get("id"))
         text = str(reply.get("text") or "")
         if text:
             entry["heard_text"] += text
+        while len(self._heard) > self.MAX_GROUPS:
+            self._heard.pop(next(iter(self._heard)))
 
-    def snapshot(self, in_reply_to=None) -> dict | None:
+    def snapshot(self, in_reply_to=None, current_reply=None,
+                 current_played_seconds: float = 0.0) -> dict | None:
+        """聞かれた分のスナップショット。
+
+        current_reply は割り込み時点で再生中だった文。
+        current_played_seconds が PARTIAL_MIN_SECONDS 以上なら、
+        その文も聞かれた分に含める (partial_reply_id 付き)。
+        """
+        entry = None
         if in_reply_to is not None:
             entry = self._heard.get(str(in_reply_to))
-            return dict(entry) if entry else None
-        if not self._heard:
+        elif current_reply is not None:
+            entry = self._heard.get(
+                str(current_reply.get("in_reply_to") or ""))
+        elif self._heard:
+            # 直近に再生したグループを返す
+            entry = next(reversed(self._heard.values()))
+        result = {
+            "in_reply_to": in_reply_to if in_reply_to is not None
+            else (entry or {}).get("in_reply_to"),
+            "heard_reply_ids": list(
+                (entry or {}).get("heard_reply_ids") or []),
+            "heard_text": (entry or {}).get("heard_text") or "",
+        }
+        if current_reply is not None:
+            current_group = current_reply.get("in_reply_to")
+            same_group = (
+                in_reply_to is None or current_group is None
+                or str(current_group) == str(in_reply_to))
+            if (same_group
+                    and current_reply.get("id")
+                    not in result["heard_reply_ids"]
+                    and current_played_seconds
+                    >= self.PARTIAL_MIN_SECONDS):
+                result["heard_reply_ids"].append(
+                    current_reply.get("id"))
+                result["heard_text"] += str(
+                    current_reply.get("text") or "")
+                result["partial_reply_id"] = current_reply.get("id")
+            if result["in_reply_to"] is None:
+                result["in_reply_to"] = current_group
+        if entry is None and not result["heard_reply_ids"]:
             return None
-        # 直近に再生したグループを返す
-        return dict(next(reversed(self._heard.values())))
+        return result
 
     def clear(self) -> None:
         self._heard.clear()

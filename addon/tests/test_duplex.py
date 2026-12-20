@@ -88,3 +88,33 @@ def test_heard_tracker():
     assert snap["heard_reply_ids"] == [1, 2]
     assert snap["heard_text"] == "一文目。二文目。"
     assert tracker.snapshot(99) is None
+
+
+def test_heard_tracker_partial_current_sentence():
+    # 1文目の途中で割り込まれても聞かれた分が0文字にならない
+    tracker = duplex.HeardTracker()
+    current = {"id": 1, "in_reply_to": 10, "text": "一文目です。"}
+    snap = tracker.snapshot(10, current_reply=current,
+                            current_played_seconds=1.2)
+    assert snap["heard_reply_ids"] == [1]
+    assert snap["heard_text"] == "一文目です。"
+    assert snap["partial_reply_id"] == 1
+    # 再生開始直後 (誤検知) では含めない
+    assert tracker.snapshot(
+        10, current_reply=current, current_played_seconds=0.1) is None
+
+
+def test_heard_tracker_completed_plus_partial():
+    tracker = duplex.HeardTracker()
+    tracker.note_played({"id": 1, "in_reply_to": 10, "text": "一文目。"})
+    tracker.note_played({"id": 1, "in_reply_to": 10, "text": "一文目。"})
+    current = {"id": 2, "in_reply_to": 10, "text": "二文目。"}
+    snap = tracker.snapshot(10, current_reply=current,
+                            current_played_seconds=0.8)
+    assert snap["heard_reply_ids"] == [1, 2]  # 二重記録なし
+    assert snap["heard_text"] == "一文目。二文目。"
+    # 別グループの再生中文は混ぜない
+    other = {"id": 3, "in_reply_to": 99, "text": "別。"}
+    snap2 = tracker.snapshot(10, current_reply=other,
+                             current_played_seconds=2.0)
+    assert snap2["heard_reply_ids"] == [1]

@@ -5,7 +5,11 @@ Direction (corrected prototype): the HA integration is the WebSocket
 ``wss://<ha-host>/api/voice_bridge/ws`` so HA's own https certificate
 provides TLS.  The worker connects out (it already reaches HA over
 https with an admin long-lived token; the same Bearer token
-authenticates the WS handshake via HA auth, ``requires_admin``).
+authenticates the WS handshake via HA auth.  A worker that holds
+no real HA token (Muse dynamic_credentials surrogate) instead
+fetches a short-lived single-use token from
+``POST /api/voice_bridge/ws_token`` over its authenticated https
+path and presents that in the handshake).
 
 The add-on hop is unchanged: supervisor-internal HTTP posts plus
 long-polling (``wait=25``) for replies, which wakes immediately when a
@@ -33,6 +37,9 @@ No token or transcript/reply content is ever logged here.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import secrets
 import time
 
 MAX_FRAME_BYTES = 64 * 1024
@@ -112,6 +119,58 @@ class RateLimiter:
             return False
         self._stamps.append(now)
         return True
+
+
+class WsTokenIssuer:
+    """Short-lived, single-use WS handshake tokens.
+
+    Issued over the authenticated https API (admin long-lived token,
+    or a surrogate that the egress proxy swaps for one) so a worker
+    that never holds the real HA token can still open the wss
+    connection: it fetches a token via https, then presents it in
+    the handshake ``Authorization: Bearer`` header.  Only the
+    SHA-256 hash is kept, in memory; tokens expire after ``ttl``
+    seconds and are consumed on first successful verification.
+    Issuance is rate limited so the endpoint cannot be used to
+    mint tokens in bulk.
+    """
+
+    def __init__(self, ttl: float = 60.0, max_issue_per_minute: int = 30,
+                 clock=time.monotonic) -> None:
+        self.ttl = ttl
+        self._clock = clock
+        self._tokens: dict[str, float] = {}  # sha256 hex -> expiry
+        self._issue_limiter = RateLimiter(
+            max_frames=max_issue_per_minute, window=60.0, clock=clock)
+
+    def issue(self) -> str | None:
+        """Mint a token, or None when issuance is rate limited."""
+        if not self._issue_limiter.allow():
+            return None
+        self._prune()
+        token = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        self._tokens[digest] = self._clock() + self.ttl
+        return token
+
+    def verify(self, token: object) -> bool:
+        """Consume ``token``; True only for a live, unused token."""
+        if not isinstance(token, str) or not (16 <= len(token) <= 200):
+            return False
+        self._prune()
+        digest = hashlib.sha256(
+            token.encode("utf-8", errors="replace")).hexdigest()
+        for stored in list(self._tokens):
+            if hmac.compare_digest(stored, digest):
+                del self._tokens[stored]  # single use
+                return True
+        return False
+
+    def _prune(self) -> None:
+        now = self._clock()
+        expired = [d for d, exp in self._tokens.items() if exp <= now]
+        for digest in expired:
+            del self._tokens[digest]
 
 
 class WsHub:

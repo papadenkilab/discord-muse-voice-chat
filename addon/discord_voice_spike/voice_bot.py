@@ -1166,9 +1166,18 @@ class VoiceBot:
         if not self.playing:
             return
         if self.cfg.mode == "hybrid":
-            # 聞かれた分を報告してから破棄する (current_reply が必要)
+            # 聞かれた分を報告してから破棄する。再生中文と再生経過は
+            # ここで同期的に掴む (タスク実行時には再生ループが
+            # _current_reply を None に戻していることがある)
+            current = dict(self._current_reply) \
+                if self._current_reply else None
+            played_seconds = 0.0
+            if self._playback_started_at is not None:
+                played_seconds = max(
+                    0.0, time.monotonic() - self._playback_started_at)
             try:
-                asyncio.get_running_loop().create_task(self.report_heard())
+                asyncio.get_running_loop().create_task(
+                    self.report_heard(current, played_seconds))
             except RuntimeError:
                 pass
         discarded = self.discard_pending_replies()
@@ -1663,14 +1672,20 @@ class VoiceBot:
             )
             return False
 
-    async def report_heard(self) -> None:
+    async def report_heard(self, current=None,
+                           played_seconds: float = 0.0) -> None:
         """割り込み時: 聞かれた分だけを heard イベントでワーカーへ送る。
 
+        current / played_seconds は割り込み確定時点で掴んだ再生中文と
+        その再生経過秒。再生中だった文も聞かれた分に含めるため渡す。
         旧ワーカーは未知イベントとして無視する (後方互換)。
         返答文そのものはログに出さない。
         """
-        current = self._current_reply or {}
-        snap = self._heard.snapshot(current.get("in_reply_to"))
+        if current is None:
+            current = self._current_reply or {}
+        snap = self._heard.snapshot(
+            current.get("in_reply_to"), current_reply=current,
+            current_played_seconds=played_seconds)
         if snap is None:
             snap = {"in_reply_to": current.get("in_reply_to"),
                     "heard_reply_ids": [], "heard_text": ""}
@@ -1679,6 +1694,7 @@ class VoiceBot:
             "heard_reply_ids": snap.get("heard_reply_ids") or [],
             "heard_text": (snap.get("heard_text") or "")[:4000],
             "interrupted_reply_id": current.get("id"),
+            "partial_reply_id": snap.get("partial_reply_id"),
             "interrupted": True,
         }
         emit("normal",

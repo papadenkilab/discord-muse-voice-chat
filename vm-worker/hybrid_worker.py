@@ -45,8 +45,10 @@ VMからはDiscord VCへUDP音声送信できないため、耳と口は宅内HA
 
 任意でWebSocket経路 (ws_client.py、既定無効) も併用できる:
 ws_enabled=true で HA統合の wss://<ha>/api/voice_bridge/ws へ
-ワーカーから接続する (向きはhttpsと同じ。TLSはHAの証明書、
-認証はHA長期アクセストークン)。発話/イベントの新着と
+ワーカーから接続する (向きはhttpsと同じ。TLSはHAの証明書)。
+認証はHA長期アクセストークン、または実トークンを持たない
+surrogate環境では https経路で統合から取得する短命・単回使用
+ws_token (統合0.1.6以降、接続のたびに取得)。発話/イベントの新着と
 transcript_partial をpush受信し、返答文・相槌を reply_sentence /
 filler フレームで送る (統合が保存し、アドオンのロングポーリングが
 即起きる)。切断時は従来のhttpsポーリング/投稿へフォールバック。
@@ -2634,6 +2636,32 @@ class HaVoiceBridge(_VoiceBridgeBase):
             return None
         return forecast if isinstance(forecast, list) else None
 
+    def fetch_ws_token(self) -> str:
+        """統合から短命・単回使用のWS接続トークンを取得する。
+
+        既存https経路 (_request: surrogate認証ヘッダー＋環境プロキシ)
+        をそのまま使うので、実HAトークンを持たない
+        dynamic_credentials 環境でも取得できる。失敗時は空文字
+        (呼び出し側は再接続バックオフし、https経路は継続)。
+        """
+        try:
+            status, body = self._request(
+                "POST", "/api/voice_bridge/ws_token",
+                data=b"{}", content_type="application/json",
+                quiet=True, timeout=15, idempotent=True)
+        except Exception as e:  # noqa: BLE001 - WSは補助経路
+            log(f"ws: ws_token取得エラー ({type(e).__name__})")
+            return ""
+        if status != 200 or not body:
+            log(f"ws: ws_token取得失敗 (status={status}。"
+                "統合0.1.6以降が必要です)")
+            return ""
+        try:
+            token = str(json.loads(body).get("token") or "")
+        except (ValueError, AttributeError):
+            return ""
+        return token if 16 <= len(token) <= 200 else ""
+
     def _get_json(self, path: str, timeout: float = 30):
         status, body = self._request("GET", path, timeout=timeout)
         if status != 200 or not body:
@@ -2820,7 +2848,15 @@ class HybridWorker:
 
     # -- WebSocket経路 (ws_client.py、試作) --
     def _start_ws_client(self) -> bool:
-        """ws_enabled 時に統合へWS接続する。失敗してもhttps経路は続ける。"""
+        """ws_enabled 時に統合へWS接続する。失敗してもhttps経路は続ける。
+
+        認証は2方式: 実HAトークン (ws_token / ha_token) があれば
+        そのままハンドシェイクに使う。無い場合 (Muse
+        dynamic_credentials の surrogate 環境など) は、接続のたびに
+        既存https経路で統合から短命・単回使用トークン
+        (POST /api/voice_bridge/ws_token、統合0.1.6以降) を取得して
+        使う。実トークンをファイルへ取り出す必要はない。
+        """
         if not getattr(self.cfg, "ws_enabled", False):
             return False
         if self._ws_client is not None:
@@ -2828,19 +2864,40 @@ class HybridWorker:
         if getattr(self.cfg, "bridge_mode", "ha") != "ha":
             log("ws: bridge_mode=ha 以外ではWS経路を使いません")
             return False
+        # 接続先は ws_url、無ければ ha_base_url、それも無ければ
+        # https経路が実際に使っているクライアントの base_url から導出
+        base_url = str(getattr(self.cfg, "ha_base_url", "") or "") \
+            or str(getattr(self.client, "base_url", "") or "")
         url = str(getattr(self.cfg, "ws_url", "") or "").strip() \
-            or ws_client.derive_ws_url(
-                str(getattr(self.cfg, "ha_base_url", "") or ""))
-        token = str(getattr(self.cfg, "ws_token", "") or "") \
-            or str(getattr(self.cfg, "ha_token", "") or "")
-        if not url or not token:
+            or ws_client.derive_ws_url(base_url)
+        if not url:
             log("エラー: ws_enabled=true ですが ws_url (または "
-                "ha_base_url) / HAトークンが未設定のためWS接続しません "
+                "ha_base_url) が未設定のためWS接続しません "
                 "(https経路は継続します)")
             return False
+        token = str(getattr(self.cfg, "ws_token", "") or "") \
+            or str(getattr(self.cfg, "ha_token", "") or "")
+        auth_mode = str(getattr(self.cfg, "ha_auth_mode", "auto") or "")
+        fetch = getattr(self.client, "fetch_ws_token", None)
+        token_provider = None
+        if not token or auth_mode == "dynamic_credentials":
+            # surrogate 環境では ha_token は空か実トークンでない。
+            # https経路 (surrogate認証) で短命トークンを取得する
+            if not callable(fetch):
+                log("エラー: ws_enabled=true ですがHAトークンが無く、"
+                    "ws_token取得もできないためWS接続しません "
+                    "(https経路は継続します)")
+                return False
+            token = ""
+            token_provider = fetch
+            log("ws: HAトークン直接保持なしのため、https経路で"
+                "短命ws_tokenを取得して接続します")
         try:
             client = ws_client.WsBridgeClient(
-                url, token, on_frame=self._on_ws_frame, log=log)
+                url, token, on_frame=self._on_ws_frame, log=log,
+                token_provider=token_provider,
+                # httpsと同じ環境プロキシ経由 (無ければ直接接続)
+                socket_factory=_proxy_connect_socket)
         except ValueError as e:
             log(f"エラー: WS設定が不正です: {e} (https経路は継続)")
             return False

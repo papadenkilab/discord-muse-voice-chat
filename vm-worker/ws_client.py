@@ -6,10 +6,17 @@ same direction as the existing https API traffic::
 
     wss://<ha-host>/api/voice_bridge/ws
 
-TLS comes from HA's https certificate (verified by default); auth is
-the same admin long-lived Bearer token used for the REST API, sent in
-the handshake ``Authorization`` header and never logged.  ``ws://``
-is accepted for local testing only and logged as a warning.
+TLS comes from HA's https certificate (verified by default).  Auth is
+a Bearer token in the handshake ``Authorization`` header, never
+logged: either the admin long-lived token used for the REST API, or
+-- when the worker holds no real HA token (Muse
+dynamic_credentials surrogate) -- a short-lived single-use token
+fetched per connection attempt from ``POST /api/voice_bridge/ws_token``
+over the authenticated https path (``token_provider``).  ``ws://``
+is accepted for local testing only and logged as a warning.  An
+optional ``socket_factory(host, port)`` supplies the raw socket
+(e.g. through the environment egress proxy, same as https); it may
+return None to fall back to a direct connection.
 
 Frames are JSON text (see custom_components/voice_bridge/ws_hub.py).
 The client reconnects with backoff; while disconnected the worker
@@ -59,17 +66,20 @@ class _ProtocolError(Exception):
 
 
 class WsBridgeClient:
-    def __init__(self, url: str, token: str, on_frame, log=print,
-                 reconnect_initial: float = 1.0,
+    def __init__(self, url: str, token: str = "", on_frame=None,
+                 log=print, reconnect_initial: float = 1.0,
                  reconnect_max: float = 30.0,
-                 ping_interval: float = 25.0) -> None:
+                 ping_interval: float = 25.0,
+                 token_provider=None, socket_factory=None) -> None:
         error = validate_ws_url(url)
         if error:
             raise ValueError(error)
-        if not token:
+        if not token and token_provider is None:
             raise ValueError("WS認証トークンが未設定です")
         self.url = url
         self._token = token
+        self._token_provider = token_provider
+        self._socket_factory = socket_factory
         self._on_frame = on_frame
         self._log = log
         self._reconnect_initial = reconnect_initial
@@ -134,7 +144,17 @@ class WsBridgeClient:
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
-        raw = socket.create_connection((host, port), timeout=15)
+        token = self._token
+        if self._token_provider is not None:
+            token = str(self._token_provider() or "")
+            if not token:
+                raise _ProtocolError(
+                    "ws_token をhttps経路で取得できませんでした")
+        raw = None
+        if self._socket_factory is not None:
+            raw = self._socket_factory(host, port)
+        if raw is None:
+            raw = socket.create_connection((host, port), timeout=15)
         try:
             if parsed.scheme == "wss":
                 context = ssl.create_default_context()
@@ -150,7 +170,7 @@ class WsBridgeClient:
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {key}\r\n"
                 "Sec-WebSocket-Version: 13\r\n"
-                f"Authorization: Bearer {self._token}\r\n"
+                f"Authorization: Bearer {token}\r\n"
                 "\r\n"
             )
             sock.sendall(request.encode("ascii"))
@@ -214,7 +234,7 @@ class WsBridgeClient:
                 except (ValueError, UnicodeDecodeError):
                     self._log("ws: 不正なJSONフレームを捨てます")
                     continue
-                if isinstance(frame, dict):
+                if isinstance(frame, dict) and self._on_frame is not None:
                     self._on_frame(frame)
 
     def _read_exact(self, sock: socket.socket, count: int) -> bytes:
