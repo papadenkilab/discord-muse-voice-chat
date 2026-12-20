@@ -1,4 +1,9 @@
+FROM node:22-slim AS node
 FROM python:3.12-slim
+
+# chibi-tts (tts_engine=chibi) 用 Node 22。python:3.12-slim と同じ
+# Debian/glibc 系のためバイナリをそのまま持ち込める
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
 # libopus0: discord.py が受信音声を Opus デコードするのに必要。
 # ffmpeg: edge-tts の mp3 を再生するのに必要 (irodori は wav なので不要だが代替用)。
@@ -28,6 +33,30 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY spike.py voice_bot.py vad.py silero_vad.py silero_vad.onnx dave_patch.py stt.py tts.py cleanup.py voice_bridge.py test_tone.wav run_addon.py run.sh ./
+
+# chibi-tts: chibi-runtime 0.2.0 (Apache-2.0、npm固定) と公式モデル
+# (Hugging Face、リビジョン固定・SHA256検証)。合計約10MB。
+# npm 本体は入れず tarball を直接展開する (イメージを小さく保つ)
+COPY chibi_worker.mjs chibi-package.json /app/chibi/
+RUN set -eu; \
+    mkdir -p /app/chibi/node_modules \
+      /app/chibi/models/chibi/chibi-tts/chibi-runtime \
+      /app/chibi/models/chibi/chibi-yomi/chibi-runtime; \
+    curl -fsSL --max-time 300 -o /tmp/chibi-runtime.tgz \
+      "https://registry.npmjs.org/chibi-runtime/-/chibi-runtime-0.2.0.tgz"; \
+    tar xzf /tmp/chibi-runtime.tgz -C /app/chibi/node_modules; \
+    mv /app/chibi/node_modules/package /app/chibi/node_modules/chibi-runtime; \
+    rm /tmp/chibi-runtime.tgz; \
+    curl -fsSL --max-time 300 -o /app/chibi/models/chibi/chibi-tts/chibi-runtime/chibi-tts-int4.gguf \
+      "https://huggingface.co/simulacra-inc/chibi-tts/resolve/dbf18c4be44f3f77beb3187d861aacb60336462f/chibi-runtime/chibi-tts-int4.gguf"; \
+    curl -fsSL --max-time 300 -o /app/chibi/models/chibi/chibi-yomi/chibi-runtime/chibi-yomi-int4.gguf \
+      "https://huggingface.co/simulacra-inc/chibi-yomi/resolve/d76d99c3c193db5bdd3086cb1723e80fb70749fd/chibi-runtime/chibi-yomi-int4.gguf"; \
+    curl -fsSL --max-time 300 -o /app/chibi/models/chibi/chibi-yomi/words.tsv \
+      "https://huggingface.co/simulacra-inc/chibi-yomi/resolve/d76d99c3c193db5bdd3086cb1723e80fb70749fd/words.tsv"; \
+    echo "1679d028b8a70e3fe5838b1b96be94ec3f97dd375dfd7122b038b9cdd1004fe2  /app/chibi/models/chibi/chibi-tts/chibi-runtime/chibi-tts-int4.gguf" | sha256sum -c -; \
+    echo "a3257c28c7c8666c9918bcd59e9865098d94382af58bb515198816bade85a873  /app/chibi/models/chibi/chibi-yomi/chibi-runtime/chibi-yomi-int4.gguf" | sha256sum -c -; \
+    echo "81fe65501b38d1428b8b23b721163d4cd80a2add9789f30fa1b66f799c0e5c3e  /app/chibi/models/chibi/chibi-yomi/words.tsv" | sha256sum -c -; \
+    node --version
 RUN chmod +x run.sh
 
 CMD ["/app/run.sh"]

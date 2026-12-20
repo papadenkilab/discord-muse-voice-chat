@@ -59,6 +59,7 @@ def options_to_env(options: dict) -> dict[str, str]:
         "WHISPER_MODEL_DIR": "/data/whisper-models",
         "TTS_ENGINE": str(options.get("tts_engine") or "irodori").strip(),
         "TTS_VOICE": str(options.get("tts_voice") or "ja-JP-NanamiNeural").strip(),
+        "CHIBI_VOICE": str(options.get("chibi_voice") or "mio").strip(),
         "IRODORI_MODEL": str(options.get("irodori_model") or "irodori-tts-v5-mf").strip(),
         "IRODORI_VOICE_FILE": str(options.get("irodori_voice_file") or "").strip(),
         "IRODORI_THREADS": str(options.get("irodori_threads") or 0),
@@ -167,8 +168,11 @@ def main() -> int:
                 whisper_model=env["WHISPER_MODEL"],
                 whisper_dir=env["WHISPER_MODEL_DIR"],
                 sensevoice_dir=env["SENSEVOICE_MODEL_DIR"],
-                # hybridは宅内TTS不使用のため edge 相当 (irodoriキャッシュ削除対象)
-                tts_engine="edge" if mode == "hybrid" else env["TTS_ENGINE"],
+                # hybridは chibi 以外宅内TTS不使用のため edge 相当
+                # (irodoriキャッシュ削除対象)。chibiはモデル同梱で削除対象なし
+                tts_engine=(env["TTS_ENGINE"] if env["TTS_ENGINE"] == "chibi"
+                            else "edge") if mode == "hybrid"
+                else env["TTS_ENGINE"],
                 irodori_model=env["IRODORI_MODEL"],
                 irodori_home=os.environ.get("IRODORI_HOME", "/data/irodori"),
             )

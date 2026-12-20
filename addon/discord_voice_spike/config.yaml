@@ -1,5 +1,5 @@
 name: Discord Voice Spike
-version: "0.1.3"
+version: "0.1.4"
 slug: discord_voice_spike
 url: https://github.com/papadenkilab/discord-muse-voice-chat
 description: Discordボイス常駐（聞く→文字起こし→返答読み上げ、宅内STT/TTS）と参加・再生・録音スパイク
@@ -20,6 +20,7 @@ options:
   stt_engine: sensevoice
   whisper_model: small
   tts_engine: irodori
+  chibi_voice: mio
   tts_voice: ja-JP-NanamiNeural
   irodori_model: irodori-tts-v5-mf
   irodori_voice_file: ""
@@ -40,7 +41,8 @@ schema:
   mode: list(conversation|hybrid|spike)
   stt_engine: list(sensevoice|whisper)
   whisper_model: list(tiny|base|small|medium)
-  tts_engine: list(irodori|edge)
+  tts_engine: list(irodori|edge|chibi)
+  chibi_voice: list(mio|yamato)
   tts_voice: str
   irodori_model: list(irodori-tts-v5-mf|irodori-tts-v5|irodori-tts-v5-pdd4|irodori-tts-v5-pdd2)
   irodori_voice_file: str?

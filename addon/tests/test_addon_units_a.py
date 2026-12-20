@@ -1119,3 +1119,77 @@ def test_is_http_status_and_voice_diagnostics():
     assert "dave_protocol=1" in text
     # 内部APIが無くても落ちない
     assert "close_code=None" in voice_bot.voice_diagnostics(None)
+
+
+def test_chibi_voice_normalize_and_load_selection(monkeypatch):
+    assert tts.normalize_chibi_voice("yamato") == "yamato"
+    assert tts.normalize_chibi_voice("bogus") == "mio"
+    seen = {}
+
+    class FakeChibi:
+        def __init__(self, voice="mio"):
+            seen["voice"] = voice
+
+    monkeypatch.setattr(tts, "ChibiTts", FakeChibi)
+    engine = tts.load_tts("chibi", "v", "m", "", 0, "f32", "yamato")
+    assert isinstance(engine, FakeChibi)
+    assert seen["voice"] == "yamato"
+
+
+def test_options_to_env_chibi():
+    env = run_addon.options_to_env(
+        {"tts_engine": "chibi", "chibi_voice": "yamato"})
+    assert env["TTS_ENGINE"] == "chibi"
+    assert env["CHIBI_VOICE"] == "yamato"
+
+
+def test_text_reply_synthesized_locally(tmp_path):
+    bot = make_bot()
+    wav = tmp_path / "synth.wav"
+    wav.write_bytes(b"RIFFfake")
+
+    class FakeTts:
+        name = "chibi"
+
+        def synthesize(self, text):
+            assert text == "こんにちは。"
+            return wav
+
+    bot.tts_engine = FakeTts()
+    reply = {"id": "5", "delivery": "text", "text": "こんにちは。",
+             "in_reply_to": "1"}
+
+    async def run():
+        await bot.reply_queue.put(reply)
+        task = asyncio.create_task(bot.reply_download_loop())
+        try:
+            got_reply, path = await asyncio.wait_for(
+                bot.prepared_reply_queue.get(), timeout=5)
+            assert got_reply["id"] == "5"
+            assert Path(path) == wav
+        finally:
+            task.cancel()
+
+    asyncio.run(run())
+    assert "5" in bot.processed_reply_ids
+
+
+def test_text_reply_without_tts_is_dropped_not_crash():
+    bot = make_bot()
+    bot.tts_engine = None
+    reply = {"id": "6", "delivery": "text", "text": "こんにちは。"}
+
+    async def run():
+        await bot.reply_queue.put(reply)
+        task = asyncio.create_task(bot.reply_download_loop())
+        try:
+            for _ in range(50):
+                if "6" in bot.processed_reply_ids:
+                    break
+                await asyncio.sleep(0.05)
+            assert "6" in bot.processed_reply_ids
+            assert bot.prepared_reply_queue.empty()
+        finally:
+            task.cancel()
+
+    asyncio.run(run())

@@ -14,3 +14,9 @@ configuration:
   utterance_format:
     name: Utterance format
     description: Utterance audio format in hybrid mode. auto/opus compresses to Opus 24kbps with ffmpeg (falls back to WAV), wav sends uncompressed. The worker must accept both.
+  tts_engine:
+    name: TTS engine
+    description: irodori (local) / edge (external) / chibi (local; in hybrid mode synthesizes worker text replies locally, requires worker reply_delivery=text).
+  chibi_voice:
+    name: chibi voice
+    description: Voice for tts_engine=chibi (mio / yamato).

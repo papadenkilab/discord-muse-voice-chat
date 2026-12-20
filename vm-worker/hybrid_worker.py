@@ -547,6 +547,15 @@ class Config:
             log(f"reply_format={self.reply_format!r} は不正なため "
                 "auto として扱います")
             self.reply_format = "auto"
+        # text: 返答文だけ投稿し、宅内側 (HAアドオン chibi) で合成する。
+        # ワーカー合成・opus変換・音声投稿を省ける。受け側が未対応
+        # (旧統合等) で失敗したら音声投稿へ自動フォールバックする
+        self.reply_delivery = pick(
+            "REPLY_DELIVERY", "reply_delivery", "audio").lower()
+        if self.reply_delivery not in ("audio", "text"):
+            log(f"reply_delivery={self.reply_delivery!r} は不正なため "
+                "audio として扱います")
+            self.reply_delivery = "audio"
         self.volume_normalize_enabled = pick_bool(
             "VOLUME_NORMALIZE_ENABLED", "volume_normalize_enabled", True)
         self.volume_target_rms_dbfs = _clamped_float(
@@ -1720,11 +1729,11 @@ def _id_sort_key(value):
     return (1, 0, normalized)
 
 
-# auto時のopus変換しきい値。実測 (2026-12-19): opus変換は約0.14〜0.2秒、
-# HA経路RTT約0.25秒、転送は約400KB/秒程度と推定。48kHzモノラルwavは
-# 96KB/秒なので、約0.7秒 (64KB) 以下なら変換省略の方が速く、それ以上は
-# opus化の転送短縮が変換時間を上回る
-OPUS_AUTO_THRESHOLD_BYTES = 64 * 1024
+# auto時のopus変換しきい値。実測 (2026-12-20) では当初の想定と逆で、
+# 短い返答はopus、長い返答はwavの方が速かった。150KB以下のwavは
+# opus変換し、それより大きいものはwavのまま送る (64KBでは大半が
+# wavになってしまったため150KBへ)
+OPUS_AUTO_THRESHOLD_BYTES = 150 * 1024
 
 
 def should_convert_to_opus(audio_path: Path, reply_format: str) -> bool:
@@ -1740,7 +1749,7 @@ def should_convert_to_opus(audio_path: Path, reply_format: str) -> bool:
     if reply_format == "opus":
         return True
     try:
-        return audio_path.stat().st_size > OPUS_AUTO_THRESHOLD_BYTES
+        return audio_path.stat().st_size <= OPUS_AUTO_THRESHOLD_BYTES
     except OSError:
         return True
 
@@ -2061,6 +2070,36 @@ def build_reply_multipart(wav_path: Path, text: str,
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
+def build_reply_text_multipart(text: str, in_reply_to,
+                               idempotency_key: str | None = None,
+                               max_chars: int = MAX_REPLY_TEXT_CHARS) \
+        -> tuple[bytes, str]:
+    """text-only reply POST用 multipart body (fileなし、delivery=text)。
+
+    宅内側 (HAアドオン chibi) が文を受け取って合成・再生する。
+    旧統合は file 必須で 400 を返すため、呼び出し側が音声投稿へ
+    フォールバックする。
+    """
+    if len(text) > max_chars:
+        text = text[:max_chars]
+    boundary = f"----hybrid{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, value in (("text", text), ("in_reply_to", in_reply_to),
+                        ("delivery", "text"),
+                        ("idempotency_key",
+                         idempotency_key or make_idempotency_key(
+                             in_reply_to, "reply", 0, text))):
+        if value is None:
+            continue
+        chunks.append(f"--{boundary}\r\n".encode())
+        chunks.append(
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+        )
+        chunks.append(str(value).encode("utf-8") + b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
 def read_response_body(resp, limit: int = MAX_HTTP_RESPONSE_BYTES,
                        deadline_seconds: float = 120.0, sock=None,
                        read_timeout: float | None = None) -> bytes:
@@ -2342,6 +2381,19 @@ class _VoiceBridgeBase:
             extra_headers={"Idempotency-Key": key})
         return status in (200, 201)
 
+    def post_reply_text(self, text: str, in_reply_to,
+                        idempotency_key: str | None = None) -> bool:
+        """返答文だけを投稿する (宅内合成用)。未対応受け側ではFalse。"""
+        key = idempotency_key or make_idempotency_key(
+            in_reply_to, "reply", 0, text)
+        body, content_type = build_reply_text_multipart(
+            text, in_reply_to, idempotency_key=key)
+        status, _ = self._request(
+            "POST", "/api/voice_bridge/reply",
+            data=body, content_type=content_type,
+            extra_headers={"Idempotency-Key": key})
+        return status in (200, 201)
+
 
 class HaVoiceBridge(_VoiceBridgeBase):
     """HA voice_bridge APIクライアント。
@@ -2612,6 +2664,8 @@ class HybridWorker:
         # 直近発話の処理時間 (「何秒かかった？」即答用)
         self.last_processing_seconds: float | None = None
         self._pending_reply_audio: list[tuple[str, bytes, str]] = []
+        # text配送が受け側未対応で失敗したら以後は音声配送に切り替える
+        self._text_delivery_failed = False
         self._last_state_write = 0.0
         # active の遷移時刻 (watcher の保持期限判定用)。heartbeat で
         # updated_at だけが進んでも、退出からの経過はここで測れる
@@ -2660,6 +2714,8 @@ class HybridWorker:
         return getattr(self.cfg, "idle_poll_interval", 5.0)
 
     def _engines_loaded(self) -> bool:
+        if self._use_text_delivery():
+            return self.stt_engine is not None
         return self.stt_engine is not None and self.tts_engine is not None
 
     def activate(self) -> dict:
@@ -2686,7 +2742,8 @@ class HybridWorker:
         cfg = self.cfg
         # 挨拶先行投稿でTTSだけロード済みの場合など、不足分だけロードする
         need_stt = self.stt_engine is None
-        need_tts = self.tts_engine is None
+        # text配送では宅内合成のためワーカーTTSをロードしない
+        need_tts = self.tts_engine is None and not self._use_text_delivery()
 
         def load_stt():
             t0 = time.monotonic()
@@ -2859,6 +2916,8 @@ class HybridWorker:
         self._prune_filler_cache()
         if self.tts_engine is None:
             return 0.0
+        if self._use_text_delivery():
+            return 0.0  # 宅内合成のため事前合成キャッシュ不要
         if getattr(self.cfg, "tts_engine", "") == "chibi":
             return 0.0  # ロード・合成とも速いため事前合成キャッシュ不要
         if texts is None:
@@ -2937,6 +2996,8 @@ class HybridWorker:
             return 0.0
         if getattr(self.cfg, "reply_provider", "muse") != "muse":
             return 0.0
+        if self._use_text_delivery():
+            return 0.0  # 相槌もtext投稿する (キャッシュ不要)
         if getattr(self.cfg, "tts_engine", "") == "chibi":
             return 0.0  # 相槌はその場で合成する (キャッシュ不要)
         if self.tts_engine is None:
@@ -3006,6 +3067,16 @@ class HybridWorker:
         all_ok = True
         for index, (sentence, data, suffix) in \
                 enumerate(self.last_reply_audio):
+            if suffix == ".txt":
+                ok = self._post_sentence_text(
+                    sentence, in_reply_to, "replay", index)
+                if ok:
+                    self._current_posted = True
+                all_ok = all_ok and ok
+                log(f"文投稿 再再生{index + 1}文目: {len(sentence)}文字 "
+                    f"text (宅内合成)"
+                    + ("" if ok else " (投稿失敗)"))
+                continue
             fd, name = tempfile.mkstemp(suffix=suffix or ".wav",
                                         prefix="replay-")
             path = Path(name)
@@ -3034,6 +3105,22 @@ class HybridWorker:
 
     def _post_filler(self, in_reply_to, detected_at=None) -> bool:
         """相槌を1つ投稿する。chibiはその場で合成し、他はキャッシュを使う。"""
+        if self._use_text_delivery():
+            text = random.choice(FILLER_TEXTS)
+            ok = self._post_sentence_text(text, in_reply_to, "filler", 0)
+            if not ok:
+                self._text_delivery_failed = True
+                log("text相槌が受け付けられなかったため、音声配送へ"
+                    "切り替えます")
+                return False
+            self._current_posted = True
+            elapsed = (time.monotonic() - detected_at) \
+                if detected_at is not None else None
+            log(f"文投稿 相槌: "
+                + (f"検知から{elapsed:.1f}秒 " if elapsed is not None
+                   else "")
+                + f"{len(text)}文字 text (宅内合成)")
+            return True
         if not self.fillers:
             if getattr(self.cfg, "tts_engine", "") != "chibi" \
                     or self.tts_engine is None:
@@ -3145,6 +3232,25 @@ class HybridWorker:
         else:
             self._release_engines()
 
+    def _use_text_delivery(self) -> bool:
+        return (getattr(self.cfg, "reply_delivery", "audio") == "text"
+                and not self._text_delivery_failed)
+
+    def _post_sentence_text(self, sentence: str, in_reply_to,
+                            key_purpose: str, key_index: int) -> bool:
+        """文をtext配送で投稿する。失敗時はFalse (呼び出し側で音声へ)。"""
+        post_text = getattr(self.client, "post_reply_text", None)
+        if not callable(post_text):
+            return False
+        try:
+            return bool(post_text(
+                sentence, in_reply_to,
+                idempotency_key=make_idempotency_key(
+                    in_reply_to, key_purpose, key_index, sentence)))
+        except Exception as e:  # noqa: BLE001
+            log(f"text返答投稿エラー: {e!r}")
+            return False
+
     def _post_reply(self, reply: str, in_reply_to, split: bool = True,
                     detected_at=None, first_sentence_no: int = 1,
                     key_purpose: str = "reply",
@@ -3169,6 +3275,38 @@ class HybridWorker:
         sent_total = 0
         all_ok = True
         for index, sentence in enumerate(sentences):
+            key_index = (first_sentence_no if key_index_base is None
+                         else key_index_base) + index
+            if self._use_text_delivery():
+                t2 = time.monotonic()
+                ok = self._post_sentence_text(
+                    sentence, in_reply_to, key_purpose, key_index)
+                post_sec = time.monotonic() - t2
+                post_total += post_sec
+                if ok:
+                    self._current_posted = True
+                    # 再再生用に文だけ保持する (拡張子 .txt が目印)
+                    self._pending_reply_audio.append(
+                        (sentence, b"", ".txt"))
+                    elapsed = (time.monotonic() - detected_at) \
+                        if detected_at is not None else None
+                    log(f"文投稿 {first_sentence_no + index}文目: "
+                        + (f"検知から{elapsed:.1f}秒 "
+                           if elapsed is not None else "")
+                        + f"{len(sentence)}文字 text "
+                        + f"投稿{post_sec:.2f}秒 (宅内合成)")
+                    content_log(
+                        f"文投稿 {first_sentence_no + index}文目: "
+                        f"「{sentence}」")
+                    continue
+                # 旧統合・旧中継はtext返答を受け付けない。無言で
+                # 消さず、この文から音声配送へ切り替えて続ける
+                self._text_delivery_failed = True
+                log("text返答が受け付けられなかったため、音声配送へ"
+                    "切り替えます (統合0.1.2以上+アドオン0.1.4以上で"
+                    "tts_engine=chibi が必要です)")
+                if self.tts_engine is None:
+                    self.ensure_tts_loaded()
             t0 = time.monotonic()
             audio_path = self.tts_engine.synthesize(sentence)
             synth_sec = time.monotonic() - t0
@@ -3201,8 +3339,6 @@ class HybridWorker:
             try:
                 # 冪等キーは発話+用途+文位置+文で安定させる。再試行で
                 # 同じ文を再投稿しても受け側が重複として捨てられる
-                key_index = (first_sentence_no if key_index_base is None
-                             else key_index_base) + index
                 ok = self.client.post_reply(
                     send_path, sentence, in_reply_to,
                     idempotency_key=make_idempotency_key(
@@ -3521,7 +3657,16 @@ class HybridWorker:
         ok, sent_bytes, posted = True, 0, greeting_done
         tts_load_sec = None
         cached = None if greeting_done else self._find_cached_greeting(reply)
-        if cached is not None and not self._engines_loaded():
+        if not greeting_done and self._use_text_delivery():
+            synth_sec, normalize_sec, convert_sec, post_sec, ok, \
+                sent_bytes = self._post_reply(
+                    reply, item["id"], split=False,
+                    detected_at=detected_at, key_purpose="greeting",
+                    key_index_base=0)
+            posted = ok
+            if ok:
+                self._greeting_posted_events.add(eid)
+        elif cached is not None and not self._engines_loaded():
             t2 = time.monotonic()
             ok, sent_bytes = self._post_cached_audio(
                 cached, reply, item["id"], detected_at=detected_at)
@@ -4058,8 +4203,14 @@ def self_test() -> int:
         # 相槌は既定有効、待ち1.0秒で先行再生
         assert Config().filler_enabled is True
         assert Config().filler_delay == 1.0
-        # 返答形式の既定はauto (短いwavはopus変換省略)
+        # 返答形式の既定はauto、配送の既定はaudio
         assert Config().reply_format == "auto"
+        assert Config().reply_delivery == "audio"
+        globals()["load_config_file"] = lambda: {"reply_delivery": "text"}
+        assert Config().reply_delivery == "text"
+        globals()["load_config_file"] = lambda: {"reply_delivery": "bogus"}
+        assert Config().reply_delivery == "audio"
+        globals()["load_config_file"] = lambda: {}
         # エンジン保持の既定は1800秒、configで変更・0で即解放
         assert Config().engine_hold_seconds == 1800.0
         globals()["load_config_file"] = lambda: {"engine_hold_seconds": 0}
@@ -4231,6 +4382,11 @@ def self_test() -> int:
         assert b'name="file"; filename="reply.opus"' in body
         assert b"Content-Type: audio/ogg" in body
         assert b"OggSfake" in body
+        # text配送: fileなし、delivery=text
+        body, _ = build_reply_text_multipart("こんにちは", 7)
+        assert b'name="file"' not in body
+        assert b'name="delivery"' in body and b"\r\ntext\r\n" in body
+        assert "こんにちは".encode() in body
 
         # opus変換: 48kHzモノラルwav 1秒 → 大幅に小さくなる
         real_wav = Path(td) / "reply.wav"
@@ -4249,12 +4405,18 @@ def self_test() -> int:
         assert convert_to_opus(fake_wav) is None  # 中身がwavでない
         assert convert_to_opus(real_wav, ffmpeg_bin="/nonexistent") is None
 
-        # reply_format判定: autoは64KB超のみ変換、wav/opusは固定、
-        # wav以外は変換しない
+        # reply_format判定: autoは150KB以下を変換・超はwavのまま
+        # (2026-12-20実測で短い返答はopus、長い返答はwavが速かった)。
+        # wav/opusは固定、wav以外は変換しない
         small_wav = Path(td) / "small.wav"
         small_wav.write_bytes(b"RIFF" + b"\x00" * 1000)
-        assert should_convert_to_opus(small_wav, "auto") is False
+        assert should_convert_to_opus(small_wav, "auto") is True
         assert should_convert_to_opus(real_wav, "auto") is True  # 96KB
+        large_wav = Path(td) / "large.wav"
+        large_wav.write_bytes(b"RIFF" + b"\x00" * (151 * 1024))
+        assert should_convert_to_opus(large_wav, "auto") is False
+        assert should_convert_to_opus(large_wav, "opus") is True
+        assert should_convert_to_opus(small_wav, "wav") is False
         assert should_convert_to_opus(real_wav, "wav") is False
         assert should_convert_to_opus(small_wav, "opus") is True
         assert should_convert_to_opus(opus_path, "opus") is False

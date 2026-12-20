@@ -165,7 +165,7 @@ class _BaseView(HomeAssistantView):
 
 
 async def _read_multipart(
-    request: web.Request,
+    request: web.Request, allow_missing_file: bool = False,
 ) -> tuple[bytes, dict[str, str], str | None]:
     """Read a multipart upload; returns (audio bytes, fields, filename).
 
@@ -216,7 +216,7 @@ async def _read_multipart(
                 if len(raw) > _MAX_FIELD_BYTES or total > MAX_UPLOAD_BYTES:
                     raise StorageError("form field too large")
             fields[part.name] = raw.decode("utf-8", errors="replace")[:2000]
-    if not data:
+    if not data and not allow_missing_file:
         raise StorageError("missing file field")
     return data, fields, filename
 
@@ -298,19 +298,33 @@ class ReplyUploadView(_BaseView):
 
     async def post(self, request: web.Request) -> web.Response:
         try:
-            data, fields, filename = await _read_multipart(request)
+            # delivery=text は file なし (宅内合成用)。それ以外は従来どおり
+            data, fields, filename = await _read_multipart(
+                request, allow_missing_file=True)
             key = _request_idempotency_key(
                 request, fields.get("idempotency_key"))
-            item = await request.app["hass"].async_add_executor_job(
-                lambda: self.store.add_reply(
-                    data,
-                    fields.get("text", ""),
-                    fields.get("in_reply_to") or None,
-                    filename,
-                    fields.get("client_id") or None,
-                    idempotency_key=key,
+            if fields.get("delivery") == "text" and not data:
+                item = await request.app["hass"].async_add_executor_job(
+                    lambda: self.store.add_reply_text(
+                        fields.get("text", ""),
+                        fields.get("in_reply_to") or None,
+                        fields.get("client_id") or None,
+                        idempotency_key=key,
+                    )
                 )
-            )
+            elif not data:
+                raise StorageError("missing file field")
+            else:
+                item = await request.app["hass"].async_add_executor_job(
+                    lambda: self.store.add_reply(
+                        data,
+                        fields.get("text", ""),
+                        fields.get("in_reply_to") or None,
+                        filename,
+                        fields.get("client_id") or None,
+                        idempotency_key=key,
+                    )
+                )
         except StorageError as err:
             return _storage_error_response(err)
         except OSError as err:
@@ -321,6 +335,7 @@ class ReplyUploadView(_BaseView):
                 "created_at": item["created_at"],
                 "filename": item["filename"],
                 "content_type": item["content_type"],
+                "delivery": item.get("delivery", "audio"),
             }
         )
 

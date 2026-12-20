@@ -67,7 +67,10 @@ use, especially for commercial use.
 
 - chibi-tts / chibi-yomi models and chibi-runtime (Apache-2.0;
   models distributed via Hugging Face - see upstream for the
-  exact terms)
+  exact terms). The HA addon image fetches chibi-runtime 0.2.0
+  (npm) and the official models (pinned Hugging Face revisions,
+  SHA256-verified) at image build time; Node.js 22 (MIT) is
+  copied from the official node:22-slim image
 - SenseVoice model (FunASR Model License; not a standard OSS
   license - read the model card terms):
   https://huggingface.co/FunAudioLLM/SenseVoiceSmall

@@ -14,3 +14,9 @@ configuration:
   utterance_format:
     name: 発話の送信形式
     description: hybrid時の発話音声の形式。auto/opusはffmpegでopus 24kbpsに圧縮（無ければwav）、wavは無圧縮。ワーカー側は両対応が必要です。
+  tts_engine:
+    name: 読み上げエンジン
+    description: irodori（宅内合成）/ edge（外部合成）/ chibi（宅内合成。hybrid時はワーカーのtext返答を宅内で合成。ワーカー側 reply_delivery=text が必要）。
+  chibi_voice:
+    name: chibiの声
+    description: tts_engine=chibi のときの声（mio / yamato）。

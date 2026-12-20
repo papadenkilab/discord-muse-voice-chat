@@ -39,6 +39,7 @@
   "filler_enabled": true,
   "filler_delay_seconds": 1.0,
   "reply_format": "auto",
+  "reply_delivery": "audio",
   "volume_normalize_enabled": true,
   "volume_target_rms_dbfs": -18,
   "corrections": {

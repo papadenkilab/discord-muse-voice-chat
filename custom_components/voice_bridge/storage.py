@@ -550,8 +550,11 @@ class VoiceBridgeStore:
                 and _FILENAME_RE.match(filename)
                 and filename.split(".")[0] == item["id"]):
             item.pop("filename", None)
-        if item.get("content_type") not in REPLY_FORMATS.values():
+        if item.get("content_type") not in (
+                *REPLY_FORMATS.values(), "text/plain"):
             item.pop("content_type", None)
+        if item.get("delivery") not in (None, "audio", "text"):
+            item.pop("delivery", None)
         if "user_id" in item:
             item["user_id"] = sanitize_user_id(item["user_id"])
         for key, limit in (("name", 200), ("text", 2000), ("type", 100)):
@@ -1041,6 +1044,58 @@ class VoiceBridgeStore:
         }
         return self._add_file("replies", data, meta, ext, content_type)
 
+    def add_reply_text(
+        self,
+        text: str,
+        in_reply_to: str | None,
+        client_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict:
+        """Store a text-only reply (synthesized on the HA side).
+
+        No audio file: filename is None, delivery="text". The addon
+        reads ``text`` from the listing and synthesizes locally.
+        """
+        text = str(text or "").strip()
+        if not text:
+            raise StorageError("text reply is empty")
+        key = resolve_idempotency_key(client_id, idempotency_key)
+        existing = self._existing_for_key("replies", key)
+        if existing is not None:
+            return existing
+        self._check_open()
+        with self._lock:
+            if self._prune("replies"):
+                self._save_best_effort()
+            existing = self._find_by_idempotency_key("replies", key)
+            if existing is not None:
+                return self._public("replies", existing)
+            item = {
+                "id": self._next_id("replies"),
+                "created_at": _now_iso(),
+                "ts": time.time(),
+                "filename": None,
+                "content_type": "text/plain",
+                "delivery": "text",
+                "text": text[:2000],
+                "in_reply_to": validate_in_reply_to(in_reply_to),
+                **self._key_meta(key),
+            }
+            self._index["replies"].append(item)
+            self._prune("replies")
+            try:
+                self._save()
+            except OSError as err:
+                self._index["replies"] = [
+                    i for i in self._index["replies"]
+                    if i["id"] != item["id"]
+                ]
+                raise StorageWriteError(
+                    f"could not persist index: {err}") from err
+            result = self._public("replies", item)
+        self._notify("replies")
+        return result
+
     def add_event(
         self,
         event_type: str,
@@ -1177,9 +1232,15 @@ class VoiceBridgeStore:
         elif kind == "replies":
             out["text"] = str(item.get("text", ""))[:2000]
             out["in_reply_to"] = item.get("in_reply_to")
-            # Items stored before opus support have no filename recorded.
-            out["filename"] = item.get("filename") or f"{item['id']}.wav"
-            out["content_type"] = item.get("content_type") or "audio/wav"
+            if item.get("delivery") == "text":
+                out["delivery"] = "text"
+                out["filename"] = None
+                out["content_type"] = "text/plain"
+            else:
+                out["delivery"] = "audio"
+                # Items stored before opus support have no filename.
+                out["filename"] = item.get("filename") or f"{item['id']}.wav"
+                out["content_type"] = item.get("content_type") or "audio/wav"
         elif kind == "events":
             out["type"] = str(item.get("type", ""))[:100]
             if "payload" in item:
@@ -1239,7 +1300,7 @@ class VoiceBridgeStore:
             item = next(
                 (i for i in self._index[kind] if i["id"] == item_id), None
             )
-            if item is None:
+            if item is None or item.get("delivery") == "text":
                 return None
             filename = item.get("filename") or f"{item_id}.wav"
             content_type = item.get("content_type") or "audio/wav"

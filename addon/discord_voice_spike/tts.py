@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""読み上げエンジン (irodori-cpu / edge-tts)。
+"""読み上げエンジン (chibi-tts / irodori-cpu / edge-tts)。
+
+- chibi: Node常駐ワーカー (chibi_worker.mjs、JSON Lines) +
+  chibi-runtime 0.2.0 (Apache-2.0) + 公式モデル (イメージ同梱、
+  SHA256検証済み)。hybrid時のtext返答を宅内で合成する用途にも使う
 
 - irodori (既定): irodori-cpu の worker モード (モデル常駐、JSON Lines) で
   宅内合成。モデル (約1.65GB) は初回起動時に /data 配下へダウンロードされ
@@ -38,6 +42,13 @@ IRODORI_HOME = os.environ.get("IRODORI_HOME", "/data/irodori")
 READY_TIMEOUT = 1800  # 初回はモデル約1.65GBのDLがあるため長めに待つ
 SYNTH_TIMEOUT = 300
 EDGE_SYNTH_TIMEOUT = 60
+CHIBI_READY_TIMEOUT = 60
+CHIBI_SYNTH_TIMEOUT = 60
+CHIBI_VOICES = ("mio", "yamato")
+CHIBI_BASE_DIR = Path(os.environ.get("CHIBI_BASE_DIR", "/app/chibi"))
+CHIBI_MODEL_DIR = os.environ.get(
+    "CHIBI_MODEL_DIR", str(CHIBI_BASE_DIR / "models" / "chibi"))
+CHIBI_NODE_BIN = os.environ.get("CHIBI_NODE_BIN", "node")
 MAX_WORKER_LINE_BYTES = 16 * 1024 * 1024  # 応答1行の上限 (暴走 worker 対策)
 MAX_PCM_BYTES = 32 * 1024 * 1024  # 合成結果の上限
 # edge-tts 出力 (mp3) の上限。書き込み中に監視し、超えたら打ち切る
@@ -423,6 +434,102 @@ class IrodoriTts:
         self._kill()
 
 
+def normalize_chibi_voice(voice: str) -> str:
+    v = (voice or "").strip().lower()
+    if v in CHIBI_VOICES:
+        return v
+    print(f"[tts] chibi_voice='{voice}' は不明な値です。mio として扱います",
+          flush=True)
+    return "mio"
+
+
+class ChibiTts(IrodoriTts):
+    """chibi-tts Node常駐ワーカー (JSON Lines) のクライアント。
+
+    irodori版と同じ期限付き読み書きを再利用し、応答形式
+    (end行にpcm全体) だけ差し替える。合成は直列 (並行合成は
+    CPU競合で大幅に遅くなる実測があるため)。
+    """
+
+    name = "chibi"
+
+    def __init__(self, voice: str = "mio") -> None:
+        self.voice = normalize_chibi_voice(voice)
+        self.voice_name = self.voice
+        self.model_dir = CHIBI_MODEL_DIR
+        self._proc = None
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+        self._ids = itertools.count(1)
+        self.sample_rate = 24000
+        self.ready_timeout = CHIBI_READY_TIMEOUT
+        self.synth_timeout = CHIBI_SYNTH_TIMEOUT
+        worker = CHIBI_BASE_DIR / "chibi_worker.mjs"
+        if not worker.is_file():
+            raise RuntimeError(f"chibi_worker.mjs が見つかりません: {worker}")
+        if not (CHIBI_BASE_DIR / "node_modules" / "chibi-runtime").is_dir():
+            raise RuntimeError(
+                "node_modules/chibi-runtime がありません "
+                "(アドオンイメージの再ビルドが必要です)")
+        for rel in ("chibi-tts/chibi-runtime/chibi-tts-int4.gguf",
+                    "chibi-yomi/chibi-runtime/chibi-yomi-int4.gguf",
+                    "chibi-yomi/words.tsv"):
+            if not (Path(self.model_dir) / rel).is_file():
+                raise RuntimeError(
+                    f"chibiモデルが見つかりません: {Path(self.model_dir) / rel}")
+        self._start()
+
+    def _start(self) -> None:
+        t0 = time.monotonic()
+        self._buf = bytearray()
+        env = minimal_env("/tmp")
+        env["CHIBI_MODEL_DIR"] = self.model_dir
+        try:
+            self._proc = subprocess.Popen(
+                [CHIBI_NODE_BIN, str(CHIBI_BASE_DIR / "chibi_worker.mjs")],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                env=env, cwd=str(CHIBI_BASE_DIR))
+        except OSError as e:
+            raise RuntimeError(
+                f"Node ({CHIBI_NODE_BIN}) を起動できません: {e}。"
+                "Node 22以上が必要です") from e
+        try:
+            msg = self._wait_ready(self.ready_timeout)
+        except BaseException:
+            self._kill()
+            raise
+        self.sample_rate = _valid_sample_rate(msg.get("sample_rate"), 24000)
+        print(f"[tts] chibi-tts 準備完了 ({time.monotonic() - t0:.2f}秒、"
+              f"voice={self.voice}、sample_rate={self.sample_rate})",
+              flush=True)
+
+    def _synthesize_once(self, text: str) -> bytes:
+        req_id = str(next(self._ids))
+        deadline = time.monotonic() + self.synth_timeout
+        self._send({"type": "synthesize", "id": req_id, "text": text,
+                    "voice": self.voice}, deadline)
+        while True:
+            msg = self._read_msg(deadline)
+            if msg is None or msg.get("id") != req_id:
+                continue
+            if msg.get("type") == "end":
+                try:
+                    pcm = base64.b64decode(msg.get("pcm", ""),
+                                           validate=True)
+                except (ValueError, TypeError) as e:
+                    self._kill()
+                    raise RuntimeError(
+                        "chibi-tts の合成結果 (base64) が不正です") from e
+                if not pcm or len(pcm) % 2 or len(pcm) > MAX_PCM_BYTES:
+                    raise RuntimeError("chibi-tts の合成結果サイズが不正です")
+                self.sample_rate = _valid_sample_rate(
+                    msg.get("sample_rate"), self.sample_rate)
+                return pcm
+            if msg.get("type") == "error":
+                raise RuntimeError(
+                    f"chibi-tts 合成エラー: {msg.get('error')}")
+
+
 def normalize_precision(precision: str) -> str:
     """irodori の精度を検証する。不明な値は f32 に倒す。
 
@@ -441,8 +548,10 @@ def normalize_precision(precision: str) -> str:
 
 def load_tts(tts_engine: str, edge_voice: str, irodori_model: str,
              irodori_voice_file: str, irodori_threads: int,
-             irodori_precision: str = "f32"):
+             irodori_precision: str = "f32", chibi_voice: str = "mio"):
     """設定に応じたTTSを準備する。失敗時は例外 (フォールバックなし)。"""
+    if tts_engine == "chibi":
+        return ChibiTts(chibi_voice)
     if tts_engine == "edge":
         return EdgeTts(edge_voice)
     if tts_engine != "irodori":

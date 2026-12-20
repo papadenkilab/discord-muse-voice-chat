@@ -501,6 +501,9 @@ class Config:
             os.environ.get("TTS_VOICE", "ja-JP-NanamiNeural").strip()
             or "ja-JP-NanamiNeural"
         )
+        self.chibi_voice = (
+            os.environ.get("CHIBI_VOICE", "mio").strip().lower() or "mio"
+        )
         self.irodori_model = (
             os.environ.get("IRODORI_MODEL", "irodori-tts-v5-mf").strip()
             or "irodori-tts-v5-mf"
@@ -1497,6 +1500,34 @@ class VoiceBot:
                 if self._is_discarded_reply(reply):
                     self.processed_reply_ids.add(rid)
                     continue
+                if reply.get("delivery") == "text":
+                    # text返答: 宅内chibiで直列合成する (並行合成は
+                    # CPU競合で大幅に遅くなる実測があるため単一ループ)。
+                    # 合成中に割り込みが入ったら破棄する
+                    text = str(reply.get("text") or "").strip()
+                    if not text:
+                        self.processed_reply_ids.add(rid)
+                        continue
+                    if self.tts_engine is None:
+                        print("[voice-bot] text返答を受信しましたが"
+                              "宅内TTSが未設定です。tts_engine=chibi に"
+                              "するか、ワーカー reply_delivery=audio に"
+                              "してください", flush=True)
+                        self.processed_reply_ids.add(rid)
+                        continue
+                    t0 = time.monotonic()
+                    path = await asyncio.to_thread(
+                        self.tts_engine.synthesize, text)
+                    print(f"[voice-bot] chibi合成 {len(text)}文字 "
+                          f"{time.monotonic() - t0:.2f}秒 (id={reply['id']})",
+                          flush=True)
+                    if self._is_discarded_reply(reply):
+                        Path(path).unlink(missing_ok=True)
+                        self.processed_reply_ids.add(rid)
+                        continue
+                    self.processed_reply_ids.add(rid)
+                    await self.prepared_reply_queue.put((reply, Path(path)))
+                    continue
                 audio_bytes = await self._with_retry(
                     "返答音声の取得",
                     lambda: self.bridge.download_reply(reply["id"]),
@@ -1518,7 +1549,7 @@ class VoiceBot:
                 # 再試行しても取れなかった返答は、ここで初めて諦めて
                 # 処理済みにする (無限に取り直して順序を止めない)
                 self.processed_reply_ids.add(rid)
-                print(f"[voice-bot] 返答音声の取得エラー: {e}", flush=True)
+                print(f"[voice-bot] 返答の取得/宅内合成エラー: {e}", flush=True)
             finally:
                 self._inflight_reply_ids.discard(rid)
                 self.reply_queue.task_done()
@@ -1576,9 +1607,15 @@ class VoiceBot:
           except Exception as e:  # noqa: BLE001 - 原因を出して止める (自動切替なし)
             print(f"[voice-bot] 文字起こしエンジンの準備に失敗しました: {e}", flush=True)
             return 1
-        if self.cfg.mode == "hybrid":
+        if self.cfg.mode == "hybrid" and self.cfg.tts_engine != "chibi":
             print("[voice-bot] hybridモード: 宅内TTSは使いません (VM側で合成)", flush=True)
         else:
+            # hybrid+chibi: ワーカーのtext返答を宅内で合成する
+            # (ワーカー側 reply_delivery=text が必要。音声返答が
+            # 届いた場合はそのまま再生するので混在も可)
+            if self.cfg.mode == "hybrid":
+                print("[voice-bot] hybridモード: chibi-ttsで宅内合成します "
+                      "(text返答用。ワーカー reply_delivery=text)", flush=True)
             try:
                   self.tts_engine = await asyncio.to_thread(
                       tts.load_tts,
@@ -1588,6 +1625,7 @@ class VoiceBot:
                       self.cfg.irodori_voice_file,
                       self.cfg.irodori_threads,
                       self.cfg.irodori_precision,
+                      self.cfg.chibi_voice,
                   )
             except Exception as e:  # noqa: BLE001 - 原因を出して止める (自動切替なし)
                   print(f"[voice-bot] 読み上げエンジンの準備に失敗しました: {e}", flush=True)

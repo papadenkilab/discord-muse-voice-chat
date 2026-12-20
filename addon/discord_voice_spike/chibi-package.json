@@ -1,0 +1,12 @@
+{
+  "name": "discord-voice-addon-chibi",
+  "private": true,
+  "type": "module",
+  "version": "0.1.4",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "chibi-runtime": "0.2.0"
+  }
+}

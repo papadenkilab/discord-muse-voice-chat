@@ -205,7 +205,8 @@ SenseVoice のモデル取得に失敗した場合は、自動で whisper に切
 | `mode` | `hybrid` | `hybrid`（VM連携・入退室検知で自動参加/退出）/ `conversation`（宅内常駐・参加判定なし）/ `spike`（録音テスト） |
 | `stt_engine` | `sensevoice` | `sensevoice`（高速）/ `whisper`（精度優先の代替） |
 | `whisper_model` | `small` | `stt_engine: whisper` のときだけ有効。`tiny`/`base`/`small`/`medium` |
-| `tts_engine` | `irodori` | `irodori`（宅内合成）/ `edge`（外部合成） |
+| `tts_engine` | `irodori` | `irodori`（宅内合成）/ `edge`（外部合成）/ `chibi`（宅内合成。hybrid時はtext返答を宅内合成） |
+| `chibi_voice` | `mio` | `tts_engine: chibi` のときの声（`mio` / `yamato`） |
 | `tts_voice` | `ja-JP-NanamiNeural` | `tts_engine: edge` のときの声。例 `ja-JP-KeitaNeural` |
 | `irodori_model` | `irodori-tts-v5-mf` | irodori のモデル |
 | `irodori_voice_file` | （空） | `.voice.gguf` のパス（例 `/share/voice/main.voice.gguf`）。空ならモデル任せの声 |
@@ -266,7 +267,7 @@ APIを使う `hassio_api` とは別物です。voice_bridge APIは管理者限�
 1. Botの追加権限は不要です（VC用の表示／接続／発言／ボイスアクティビティのみ）
 2. 設定で `mode: hybrid`（既定）を確認して保存・開始する。
    家族以外が入れるVCでは `allowed_user_ids` も設定してください。
-   `stt_engine` / `tts_engine` 等のSTT・TTS設定は無視されます（宅内モデル不要）。
+   `stt_engine` 等のSTT設定は無視されます。`tts_engine: chibi` の場合だけ、ワーカーのtext返答（ワーカー側 `reply_delivery: "text"`、統合0.1.2以上）を宅内で合成します。それ以外のTTS設定は無視されます。
    cleanup有効だとSTT/TTS両キャッシュが削除されるので、残したい場合は
    `cleanup_unused_models: false` にしてください
 3. BotはVCに常駐しません。対象VCにBot以外のメンバーが入るとBotも参加し、

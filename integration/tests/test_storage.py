@@ -773,9 +773,10 @@ def test_manifest_no_placeholder_documentation():
     manifest = _json.loads((
         Path(__file__).parent.parent.parent / "custom_components"
         / "voice_bridge" / "manifest.json").read_text(encoding="utf-8"))
-    assert "documentation" not in manifest  # no fake placeholder URL
+    assert manifest["documentation"] == \
+        "https://github.com/papadenkilab/discord-muse-voice-chat"
     assert manifest["iot_class"] == "local_push"
-    assert manifest["version"] == "0.1"
+    assert manifest["version"] == "0.1.2"
 
 
 def test_opus_utterance_round_trip(tmp_path):
@@ -797,3 +798,31 @@ def test_opus_utterance_round_trip(tmp_path):
         raise AssertionError("不正形式が通った")
     except StorageError:
         pass
+
+
+def test_reply_text_roundtrip(store):
+    item = store.add_reply_text("こんにちは。", "1",
+                                idempotency_key="hybrid-text1")
+    assert item["delivery"] == "text"
+    assert item["filename"] is None
+    assert item["content_type"] == "text/plain"
+    assert item["text"] == "こんにちは。"
+    assert store.file_path("replies", item["id"]) is None
+    items, _ = store.list_after("replies", "0")
+    assert items[-1]["delivery"] == "text"
+    # 冪等キー再送は重複を作らない
+    again = store.add_reply_text("こんにちは。", "1",
+                                 idempotency_key="hybrid-text1")
+    assert again["id"] == item["id"]
+    with pytest.raises(StorageError):
+        store.add_reply_text("  ", None)
+
+
+def test_reply_text_persistence_across_reopen(tmp_path):
+    store = VoiceBridgeStore(tmp_path)
+    item = store.add_reply_text("テストです。", None)
+    reopened = VoiceBridgeStore(tmp_path)
+    items, _ = reopened.list_after("replies", "0")
+    assert items[0]["id"] == item["id"]
+    assert items[0]["delivery"] == "text"
+    assert items[0]["filename"] is None
