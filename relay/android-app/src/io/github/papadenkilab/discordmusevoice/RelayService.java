@@ -1,4 +1,4 @@
-package com.example.voicerelay;
+package io.github.papadenkilab.discordmusevoice;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -32,8 +32,8 @@ import android.os.Looper;
  * 新設定で起動に失敗した場合は旧設定での再起動を試みる。
  */
 public class RelayService extends Service {
-    public static final String ACTION_START = "com.example.voicerelay.START";
-    public static final String ACTION_STOP = "com.example.voicerelay.STOP";
+    public static final String ACTION_START = "io.github.papadenkilab.discordmusevoice.START";
+    public static final String ACTION_STOP = "io.github.papadenkilab.discordmusevoice.STOP";
     public static final String PREFS = "relay_settings";
     public static final String KEY_BOT_TOKEN = "bot_token";
     public static final String KEY_VC_ID = "voice_channel_id";

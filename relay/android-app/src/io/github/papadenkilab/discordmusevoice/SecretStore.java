@@ -1,4 +1,4 @@
-package com.example.voicerelay;
+package io.github.papadenkilab.discordmusevoice;
 
 import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;

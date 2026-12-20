@@ -1,4 +1,4 @@
-package com.example.voicerelay;
+package io.github.papadenkilab.discordmusevoice;
 
 import java.util.HashMap;
 import java.util.HashSet;

@@ -2,7 +2,7 @@
 <!-- バージョンは APK を作るたびに必ず上げること (versionCode と versionName 両方)。
      初版 v0.1 / versionCode 1。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.example.voicerelay"
+    package="io.github.papadenkilab.discordmusevoice"
     android:versionCode="1"
     android:versionName="0.1">
 
@@ -17,7 +17,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
-        android:label="Discord Voice Relay"
+        android:label="Discord Muse Voice"
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:usesCleartextTraffic="false">

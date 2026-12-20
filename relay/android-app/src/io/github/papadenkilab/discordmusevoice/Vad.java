@@ -1,4 +1,4 @@
-package com.example.voicerelay;
+package io.github.papadenkilab.discordmusevoice;
 
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayDeque;

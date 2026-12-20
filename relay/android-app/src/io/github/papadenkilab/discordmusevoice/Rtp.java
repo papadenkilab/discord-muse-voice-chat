@@ -1,4 +1,4 @@
-package com.example.voicerelay;
+package io.github.papadenkilab.discordmusevoice;
 
 /**
  * RTP/RTCP ヘッダの最小判定 (純Java、単体テスト可能)。

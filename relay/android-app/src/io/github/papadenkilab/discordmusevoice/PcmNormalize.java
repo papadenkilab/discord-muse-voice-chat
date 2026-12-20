@@ -1,4 +1,4 @@
-package com.example.voicerelay;
+package io.github.papadenkilab.discordmusevoice;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;

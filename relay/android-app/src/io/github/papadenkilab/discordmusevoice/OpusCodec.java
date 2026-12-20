@@ -1,4 +1,4 @@
-package com.example.voicerelay;
+package io.github.papadenkilab.discordmusevoice;
 
 import android.media.MediaCodec;
 import android.media.MediaFormat;

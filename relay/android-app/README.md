@@ -259,7 +259,7 @@ Android端末単体で Discord ボイスチャンネルに参加し、発話・�
   ファイルは孤児として削除される。
 - targetSdk 34。Android 15 (API 35) 以降では dataSync FGS に
   6時間/日の上限があるため、targetSdk を上げる際は要再検討。
-- パッケージ名 `com.example.voicerelay`、debug署名。
+- パッケージ名 `io.github.papadenkilab.discordmusevoice`、debug署名。
 - XChaCha20-Poly1305 の Poly1305 は BigInteger 実装で定数時間ではない。
 - Voice Gateway READY の UDP送信先は公開IPのみ許可する。正規の
   Discord ボイスサーバーは公開IP前提で、loopback / LAN 内に立てた
@@ -337,14 +337,14 @@ joined イベントの payload には `names` と `user_ids` が入る
 ```bash
 # 音声まわり純Java部分
 javac -encoding UTF-8 -d /tmp/vt \
-  src/com/example/voicerelay/{Json,WsClient,VoiceIp,XChaCha20Poly1305,TransportCrypto,Vad,ReplyAudio,Rtp,PcmNormalize,RtpReplay,LogStore}.java \
+  src/io/github/papadenkilab/discordmusevoice/{Json,WsClient,VoiceIp,XChaCha20Poly1305,TransportCrypto,Vad,ReplyAudio,Rtp,PcmNormalize,RtpReplay,LogStore}.java \
   tests/stubs/android/util/Log.java tests/VoiceUnitTest.java
-java -cp /tmp/vt com.example.voicerelay.VoiceUnitTest
+java -cp /tmp/vt io.github.papadenkilab.discordmusevoice.VoiceUnitTest
 
 # APIサーバー
 javac -encoding UTF-8 -d /tmp/vrtest \
-  src/com/example/voicerelay/BridgeStore.java \
-  src/com/example/voicerelay/BridgeServer.java \
+  src/io/github/papadenkilab/discordmusevoice/BridgeStore.java \
+  src/io/github/papadenkilab/discordmusevoice/BridgeServer.java \
   tests/BridgeServerTest.java
 java -cp /tmp/vrtest BridgeServerTest
 ```
@@ -360,7 +360,7 @@ HTTP部分の同等項目は Python クライアントで確認している。
 ```
 AndroidManifest.xml     versionCode/versionName はここ
 build.sh                Gradle不要ビルド
-src/com/example/voicerelay/
+src/io/github/papadenkilab/discordmusevoice/
   MainActivity.java     設定画面・開始/停止・ログ表示
   RelayService.java     フォアグラウンドサービス (設定変更で再起動)
   SecretStore.java      トークンのKeystore暗号化保存・平文移行

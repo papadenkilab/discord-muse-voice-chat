@@ -1,4 +1,4 @@
-package com.example.voicerelay;
+package io.github.papadenkilab.discordmusevoice;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -10,9 +10,9 @@ import java.util.Map;
  * Discord VC参加まわりの純Java部分のデスクトップ単体テスト (APK外)。
  * 実行:
  *   javac -encoding UTF-8 -d /tmp/vt \
- *     src/com/example/voicerelay/{Json,WsClient,VoiceIp,XChaCha20Poly1305,TransportCrypto,Vad,ReplyAudio,Rtp,PcmNormalize,RtpReplay,LogStore}.java \
+ *     src/io/github/papadenkilab/discordmusevoice/{Json,WsClient,VoiceIp,XChaCha20Poly1305,TransportCrypto,Vad,ReplyAudio,Rtp,PcmNormalize,RtpReplay,LogStore}.java \
  *     tests/stubs/android/util/Log.java tests/VoiceUnitTest.java
- *   java -cp /tmp/vt com.example.voicerelay.VoiceUnitTest
+ *   java -cp /tmp/vt io.github.papadenkilab.discordmusevoice.VoiceUnitTest
  */
 public class VoiceUnitTest {
     private static int passed = 0;

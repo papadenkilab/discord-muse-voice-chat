@@ -1,5 +1,5 @@
-import com.example.voicerelay.BridgeServer;
-import com.example.voicerelay.BridgeStore;
+import io.github.papadenkilab.discordmusevoice.BridgeServer;
+import io.github.papadenkilab.discordmusevoice.BridgeStore;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -12,8 +12,8 @@ import java.nio.file.Files;
 
 /**
  * BridgeServer のデスクトップ単体テスト (APKには含まれない)。
- * 実行: javac -d /tmp/vrtest src/com/example/voicerelay/BridgeStore.java \
- *         src/com/example/voicerelay/BridgeServer.java tests/BridgeServerTest.java
+ * 実行: javac -d /tmp/vrtest src/io/github/papadenkilab/discordmusevoice/BridgeStore.java \
+ *         src/io/github/papadenkilab/discordmusevoice/BridgeServer.java tests/BridgeServerTest.java
  *       java -cp /tmp/vrtest BridgeServerTest
  */
 public class BridgeServerTest {

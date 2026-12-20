@@ -1,4 +1,4 @@
-package com.example.voicerelay;
+package io.github.papadenkilab.discordmusevoice;
 
 /**
  * Voice Gateway READY の UDP 送信先IP検証 (純Java、テスト可能)。
