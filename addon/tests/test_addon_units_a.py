@@ -1460,56 +1460,70 @@ def test_options_to_env_ha_stt():
     assert env["STT_ENGINE"] == "haas"
     assert env["HAAS_QUANT"] == "q4_k"
     assert env["HAAS_MODE"] == "verbatim"
+    assert env["HAAS_THREADS"] == "0"
     env = run_addon.options_to_env({})
     assert env["STT_LOCATION"] == "worker"
-    assert env["HAAS_QUANT"] == "q8_0"
+    assert env["HAAS_QUANT"] == ""
     assert env["HAAS_MODE"] == "intended"
 
 
-def test_haas_engine_worker_protocol(tmp_path, monkeypatch):
-    import io
-    import json as _json
+def test_haas_engine_onnx_protocol(tmp_path, monkeypatch):
+    monkeypatch.setattr(stt, "ensure_haas_model", lambda d: tmp_path)
+    calls = {}
 
-    model = tmp_path / stt.HAAS_FILES["q4_k"][0]
-    model.write_bytes(b"x")
-    monkeypatch.setattr(stt, "ensure_haas_model",
-                        lambda d, q: model)
-    sent = []
+    def fake_load(path, variant=None, threads=None):
+        calls["load"] = (str(path), variant, threads)
+        return object(), object()
 
-    class FakeStdin(io.StringIO):
-        def write(self, s):
-            sent.append(s)
-            return super().write(s)
+    class Result:
+        text = "明日の天気は晴れです。"
 
-    class FakeProc:
-        def __init__(self, argv, **kwargs):
-            self.argv = argv
-            self.stdin = FakeStdin()
-            self.stdout = io.StringIO(
-                _json.dumps({"type": "ready", "protocol": 4}) + "\n"
-                + _json.dumps({"type": "progress", "id": "1",
-                               "done": 0.5}) + "\n"
-                + _json.dumps({"type": "end", "id": "1",
-                               "text": "明日の天気は晴れです。",
-                               "stop": "complete"}) + "\n")
+    def fake_transcribe(backend, tokenizer, audio, mode=None):
+        calls.setdefault("modes", []).append(mode)
+        calls["audio_len"] = len(audio)
+        return Result()
 
-        def poll(self):
-            return None
-
-        def wait(self, timeout=None):
-            return 0
-
-    engine = stt.HaasEngine(str(tmp_path), "q4_k", "intended",
-                            popen=lambda argv, **kw: FakeProc(argv))
-    assert engine.name == "haas-q4_k-intended"
+    engine = stt.HaasEngine(str(tmp_path), "intended", 0,
+                            load_fn=fake_load,
+                            transcribe_fn=fake_transcribe)
+    assert engine.name == "haas-int8-intended"
+    assert calls["load"][1] == "int8"
+    assert 1 <= calls["load"][2] <= 4  # threads=0 は自動で最大4
+    assert calls["modes"] == ["intended"]  # ウォームアップ1回
     pcm = b"\x00\x10" * 48000  # 48kHz stereo 0.5秒分相当
     assert engine.transcribe(pcm) == "明日の天気は晴れです。"
-    lines = [_json.loads(s) for s in sent]
-    assert lines[0]["type"] == "chunk"
-    assert lines[-1]["type"] == "transcribe"
-    assert lines[-1]["sample_rate"] == 16000
-    assert lines[-1]["transcript_mode"] == "intended"
-    engine.close()
+    assert calls["modes"] == ["intended", "intended"]
+    assert calls["audio_len"] == 8000  # 16kHz mono 0.5秒
+
+
+def test_haas_threads_resolve():
+    assert stt.haas_threads_resolve(0) == max(1, min(4, __import__("os").cpu_count() or 2))
+    assert stt.haas_threads_resolve(2) == 2
+    assert stt.haas_threads_resolve(99) == 8
+
+
+def test_ensure_haas_model_downloads_missing(tmp_path, monkeypatch):
+    import hashlib as _hashlib
+
+    payload = b"model-bytes"
+    monkeypatch.setattr(stt, "HAAS_ONNX_FILES", {
+        "config.json": (len(payload),
+                        _hashlib.sha256(payload).hexdigest()),
+    })
+
+    def fake_download(url, dest, **kw):
+        assert stt.HAAS_REVISION in url
+        Path(dest).write_bytes(payload)
+        return len(payload)
+
+    monkeypatch.setattr(stt, "download_with_deadline", fake_download)
+    assert stt.ensure_haas_model(tmp_path) == tmp_path
+    assert (tmp_path / "config.json").read_bytes() == payload
+    # 2回目は検証のみでダウンロードしない
+    monkeypatch.setattr(
+        stt, "download_with_deadline",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("DL不要")))
+    assert stt.ensure_haas_model(tmp_path) == tmp_path
 
 
 def test_transcript_post_and_fallback_on_400():
@@ -1518,7 +1532,7 @@ def test_transcript_post_and_fallback_on_400():
     bot.cfg.stt_location = "ha"
 
     class FakeEngine:
-        name = "haas-q8_0-intended"
+        name = "haas-int8-intended"
 
         def transcribe(self, pcm):
             return "明日の天気は？"
@@ -1568,33 +1582,3 @@ def test_transcript_post_success():
     assert got["text"] == "こんにちは。"
     assert got["stt_engine"] == "sensevoice"
     assert "42" in bot._session_utterance_ids
-
-
-def test_select_speech_binary_avx2_official():
-    binary, reason = stt.select_speech_binary(
-        {"avx2", "fma", "f16c", "sse4_2"}, exists=lambda p: True)
-    assert binary == stt.SPEECH_BIN_AVX2
-    assert "公式" in reason
-
-
-def test_select_speech_binary_j4205_sse42():
-    # Pentium J4205 (Apollo Lake): SSE4.2まで、AVX/AVX2なし
-    binary, reason = stt.select_speech_binary(
-        {"sse4_2", "ssse3", "sse4_1"}, exists=lambda p: True)
-    assert binary == stt.SPEECH_BIN_SSE42
-    assert "SSE4.2" in reason
-
-
-def test_select_speech_binary_none_raises():
-    try:
-        stt.select_speech_binary({"sse4_2"}, exists=lambda p: False)
-    except RuntimeError as e:
-        assert "speech.cpp" in str(e)
-    else:
-        raise AssertionError("RuntimeError expected")
-
-
-def test_cpu_flags_parse():
-    flags = stt.cpu_flags(
-        "processor\t: 0\nflags\t\t: fpu sse4_2 ssse3\n")
-    assert flags == {"fpu", "sse4_2", "ssse3"}

@@ -55,8 +55,10 @@ def options_to_env(options: dict) -> dict[str, str]:
         "ALLOWED_USER_IDS": str(options.get("allowed_user_ids") or "").strip(),
         "STT_LOCATION": str(options.get("stt_location") or "worker").strip(),
         "STT_ENGINE": str(options.get("stt_engine") or "sensevoice").strip(),
-        "HAAS_QUANT": str(options.get("haas_quant") or "q8_0").strip(),
+        # 廃止設定 (ONNX int8化)。明示された場合だけ渡して無視ログを出す
+        "HAAS_QUANT": str(options.get("haas_quant") or "").strip(),
         "HAAS_MODE": str(options.get("haas_mode") or "intended").strip(),
+        "HAAS_THREADS": str(options.get("haas_threads") or 0),
         "HAAS_MODEL_DIR": "/data/haas-model",
         "SENSEVOICE_MODEL_DIR": "/data/sensevoice-model",
         "WHISPER_MODEL": str(options.get("whisper_model") or "small").strip(),

@@ -25,10 +25,13 @@ configuration:
     description: Hybrid transcription. worker (default, sends audio to the VM) / ha (transcribes locally and sends text only; requires integration 0.1.3+ and updated worker).
   stt_engine:
     name: STT engine
-    description: sensevoice (fast) / whisper (accuracy) / haas (Haas-ja-v1.5 with intended mode, amd64 only, 380-684MB first download).
+    description: sensevoice (fast) / whisper (accuracy) / haas (Haas-ja-v1.5 ONNX int8 with intended mode, ~628MB first download).
   haas_quant:
-    name: Haas quantization
-    description: q8_0 (684MB, accuracy) / q6_k (536MB) / q5_k (455MB) / q4_k (379MB, light). Try q4_k first on low-end CPUs.
+    name: Haas quantization (deprecated)
+    description: Unused since the addon Haas moved to ONNX int8 (worker-side Haas only). Existing values are ignored.
   haas_mode:
     name: Haas transcript mode
     description: intended (default, fillers removed) / verbatim (as spoken).
+  haas_threads:
+    name: Haas threads
+    description: 0 (default, auto up to 4) to 8. 4 is a good value on Pentium J4205-class CPUs.

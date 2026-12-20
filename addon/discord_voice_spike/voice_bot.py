@@ -506,7 +506,7 @@ class Config:
             )
             self.stt_location = "worker"
         self.haas_quant = (
-            os.environ.get("HAAS_QUANT", "q8_0").strip().lower() or "q8_0"
+            os.environ.get("HAAS_QUANT", "").strip().lower()
         )
         self.haas_mode = (
             os.environ.get("HAAS_MODE", "intended").strip().lower()
@@ -514,6 +514,11 @@ class Config:
         )
         if self.haas_mode not in ("intended", "verbatim"):
             self.haas_mode = "intended"
+        try:
+            self.haas_threads = int(
+                os.environ.get("HAAS_THREADS", "0") or 0)
+        except ValueError:
+            self.haas_threads = 0
         self.haas_dir = os.environ.get(
             "HAAS_MODEL_DIR", "/data/haas-model")
         self.whisper_model = os.environ.get("WHISPER_MODEL", "small").strip() or "small"
@@ -1964,6 +1969,7 @@ class VoiceBot:
                 self.cfg.haas_dir,
                 self.cfg.haas_quant,
                 self.cfg.haas_mode,
+                getattr(self.cfg, "haas_threads", 0),
             )
           except Exception as e:  # noqa: BLE001
             if ha_stt:

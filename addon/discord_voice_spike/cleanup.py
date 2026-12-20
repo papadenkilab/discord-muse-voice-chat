@@ -7,8 +7,8 @@
   - stt_engine=sensevoice: whisper キャッシュを全削除
   - stt_engine=whisper: SenseVoice キャッシュを削除し、whisper は
     選択中サイズ以外を削除
-  - stt_engine=haas: SenseVoice・whisper を削除し、Haas は選択中
-    量子化以外を削除
+  - stt_engine=haas: SenseVoice・whisper を削除し、Haas ONNX
+    モデルは残す (旧GGUFキャッシュは削除)
   - tts_engine=edge: irodori キャッシュを全削除
   - tts_engine=irodori: 選択中 irodori_model 以外を削除
 - どのモデルか判定できないファイル・フォルダは消さない (安全側)。
@@ -46,13 +46,17 @@ _WHISPER_RE = re.compile(
 # SenseVoice キャッシュ内の既知ファイル (stt.py が置くものだけ)
 _SENSEVOICE_FILES = ("model.int8.onnx", "tokens.txt", ".download.tar.bz2")
 
-# Haas キャッシュ内の既知ファイル (stt.py が置くものだけ)
-_HAAS_FILES = {
-    "q8_0": "Haas-629M-ja-v1.5-Q8_0.gguf",
-    "q6_k": "Haas-629M-ja-v1.5-Q6_K.gguf",
-    "q5_k": "Haas-629M-ja-v1.5-Q5_K.gguf",
-    "q4_k": "Haas-629M-ja-v1.5-Q4_K.gguf",
-}
+# Haas キャッシュ内の既知ファイル (stt.py が置くものだけ)。
+# ONNX int8 一式と、旧 speech.cpp GGUF (0.1.8以前) の残骸
+_HAAS_ONNX_FILES = (
+    "config.json", "tokenizer.model", "preprocessor.npz",
+    "int8/encoder.onnx", "int8/encoder.onnx.data",
+    "int8/decoder_joint.onnx", "int8/decoder_joint_intended.onnx",
+)
+_HAAS_GGUF_FILES = (
+    "Haas-629M-ja-v1.5-Q8_0.gguf", "Haas-629M-ja-v1.5-Q6_K.gguf",
+    "Haas-629M-ja-v1.5-Q5_K.gguf", "Haas-629M-ja-v1.5-Q4_K.gguf",
+)
 
 
 def classify_irodori_dir(name: str) -> str | None:
@@ -137,17 +141,25 @@ def _cleanup_sensevoice(sensevoice_dir: Path, freed: list[int]) -> None:
         pass
 
 
-def _cleanup_haas(haas_dir: Path, keep_quant: str | None,
+def _cleanup_haas(haas_dir: Path, keep_onnx: bool,
                   freed: list[int]) -> None:
     if not haas_dir.is_dir():
         return
-    for quant, name in _HAAS_FILES.items():
-        if keep_quant is not None and quant == keep_quant:
-            continue
+    # 旧GGUFは現行エンジンでは使わないため常に削除
+    for name in _HAAS_GGUF_FILES:
         p = haas_dir / name
         if p.is_file():
-            _remove(p, f"Haasモデル {quant}", freed)
-    for p in haas_dir.glob(".download-*"):
+            _remove(p, "Haas旧GGUFモデル", freed)
+    if not keep_onnx:
+        for rel in _HAAS_ONNX_FILES:
+            p = haas_dir / rel
+            if p.is_file():
+                _remove(p, "Haasモデル", freed)
+        try:
+            (haas_dir / "int8").rmdir()
+        except OSError:
+            pass
+    for p in haas_dir.rglob(".download-*"):
         if p.is_file():
             _remove(p, "Haasモデル (未完了ダウンロード)", freed)
     try:
@@ -177,18 +189,18 @@ def cleanup_unused_models(
         if stt_engine == "none":  # hybrid+worker: 宅内STT不使用
             _cleanup_sensevoice(Path(sensevoice_dir), freed)
             _cleanup_whisper(Path(whisper_dir), None, freed)
-            _cleanup_haas(Path(haas_dir), None, freed)
+            _cleanup_haas(Path(haas_dir), False, freed)
         elif stt_engine == "haas":
             _cleanup_sensevoice(Path(sensevoice_dir), freed)
             _cleanup_whisper(Path(whisper_dir), None, freed)
-            _cleanup_haas(Path(haas_dir), haas_quant, freed)
+            _cleanup_haas(Path(haas_dir), True, freed)
         elif stt_engine == "whisper":
             _cleanup_sensevoice(Path(sensevoice_dir), freed)
             _cleanup_whisper(Path(whisper_dir), whisper_model, freed)
-            _cleanup_haas(Path(haas_dir), None, freed)
+            _cleanup_haas(Path(haas_dir), False, freed)
         else:  # sensevoice (不明値も stt.py と同じく sensevoice 扱い)
             _cleanup_whisper(Path(whisper_dir), None, freed)
-            _cleanup_haas(Path(haas_dir), None, freed)
+            _cleanup_haas(Path(haas_dir), False, freed)
 
         models_dir = (
             Path(irodori_home) / ".cache" / "speech.cpp" / "models"

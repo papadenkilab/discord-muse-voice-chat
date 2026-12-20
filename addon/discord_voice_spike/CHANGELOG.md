@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.9
+
+- アドオン側Haas-ja-v1.5をONNX Runtime方式へ置き換えた: 非公式ONNX変換 `basyauma-tech/Haas-ja-v1.5-onnx` int8（リビジョン固定・全ファイルSHA256検証、合計約628MBを初回に `/data` へダウンロード）と推論パッケージ `haas-ja-local[onnx]`（コミット固定、Apache-2.0）を使う。`haas_mode: intended`（既定、フィラー除去）は `decoder_joint_intended.onnx` への差し替えで実現する。ONNX Runtime公式wheelは実行時にCPU機能を判定するため、AVX2のないPentium J4205でも公式配布のまま動き、実測はint8 intendedでRTF 0.62〜0.82（threads=4、メモリ約1.5GB）でした。aarch64でも使えます。0.1.8のspeech.cpp SSE4.2ソースビルド併載は廃止し、イメージ再ビルドも速くなります。`haas_threads`（既定0=自動で最大4）を追加。`haas_quant` はアドオン側では使われなくなりました（既存設定は無視されます。ワーカー側Haasでは従来どおり有効）。旧GGUFキャッシュは自動削除の対象です。読み込み時にウォームアップ推論を1回行います。**イメージ再ビルドが必要です**
+
 ## 0.1.8
 
 - Haas-ja-v1.5 を AVXなしCPU（Pentium J4205等、SSE4.2まで）でも使えるようにした: speech.cpp公式バイナリは AVX2/FMA/F16C 必須（Haswell以降）で J4205 では不正命令で落ちるため、同じ v0.20.0 ソースを SSE4.2 のみでビルドした `speech-sse42` をイメージに併載し、起動時にCPUフラグで公式/SSE4.2を自動選択する（選択結果は `[stt] speech.cppバイナリ:` ログ）。どちらも使えない場合は明示エラーにして音声送信（ワーカー文字起こし）へフォールバックする。**イメージ再ビルドが必要です（初回はspeech.cppのソースビルド分だけ構築時間が伸びます）**。SSE4.2版はAVX2版よりかなり遅く（VM実測: 6.7秒音声を約13秒、q4_k）、J4205級では会話用途には厳しい可能性があります。精度・intended優先で試す場合は `haas_quant: q4_k` から測定し、遅ければ宅内SenseVoice（J4205実測RTF 0.28〜0.43）かワーカー側Haas（`stt_engine: "haas"`、VM実測6.7秒音声を約2.3秒）へ切り替えてください

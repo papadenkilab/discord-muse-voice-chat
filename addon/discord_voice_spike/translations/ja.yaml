@@ -25,10 +25,13 @@ configuration:
     description: hybrid時の文字起こし。worker（既定、音声を送ってVM側で文字起こし）/ ha（宅内で文字起こししてテキストだけ送信。統合0.1.3以上とワーカー更新が必要）。
   stt_engine:
     name: 文字起こしエンジン
-    description: sensevoice（高速）/ whisper（精度優先）/ haas（Haas-ja-v1.5、intended対応、amd64のみ、初回に約380〜684MBダウンロード）。
+    description: sensevoice（高速）/ whisper（精度優先）/ haas（Haas-ja-v1.5 ONNX int8、intended対応、初回に約628MBダウンロード）。
   haas_quant:
-    name: Haasモデル量子化
-    description: q8_0（684MB、精度優先）/ q6_k（536MB）/ q5_k（455MB）/ q4_k（379MB、軽量）。低性能CPUではq4_kから試してください。
+    name: Haasモデル量子化（廃止）
+    description: アドオン側HaasのONNX int8化に伴い使われません（ワーカー側Haasでのみ有効）。既存設定があっても無視されます。
   haas_mode:
     name: Haas文字起こしモード
     description: intended（既定、フィラー除去）/ verbatim（発話どおり）。
+  haas_threads:
+    name: Haasスレッド数
+    description: 0（既定、自動で最大4）〜8。Pentium J4205級では4が目安です。

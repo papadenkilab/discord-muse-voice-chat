@@ -79,7 +79,7 @@ Silero判定（発話区切りと共有する1モデル）も要求し、非音�
 | `sensevoice`（既定） | 約1秒（返答まで5〜7.5秒、うちTTSが4〜6秒） | 良好 | SenseVoice int8。初回にモデル約156MBをダウンロード |
 | `whisper` + `small` | 12〜24秒（返答まで17〜29秒） | そこそこ | 遅すぎて会話にならない |
 | `whisper` + `base` | 約4秒（返答まで約9秒） | 微妙（早口が崩れる） | |
-| `haas` | 要実測（VM・q4_kで6.7秒音声を約2.1秒） | Haas-ja-v1.5（CER約5.1%公称） | speech.cpp GGUF。`haas_mode: intended`（既定）でフィラー除去、`verbatim` で発話どおり。初回にモデル379〜684MBをダウンロード（SHA256検証）。**amd64のみ**（speech.cpp公式バイナリにarm64版なし。aarch64では音声送信へフォールバック）。公式バイナリはAVX2/FMA/F16C必須のため、AVXなしCPU（Pentium J4205等）では同梱のSSE4.2ビルドを自動選択（0.1.8以降、AVX2版より遅め。J4205級では `haas_quant: q4_k` から測定推奨） |
+| `haas` | J4205実測 RTF 0.62〜0.82（int8 intended、threads=4） | Haas-ja-v1.5（CER約5.1%公称） | ONNX Runtime int8（非公式変換）。`haas_mode: intended`（既定）でフィラー除去、`verbatim` で発話どおり。初回にモデル約628MBをダウンロード（SHA256検証、メモリ約1.5GB）。AVX2なしCPU（Pentium J4205等）・aarch64でも動作 |
 
 SenseVoice のモデル取得に失敗した場合は、自動で whisper に切り替えず
 エラーで止まります（原因が隠れるため）。ログを確認してください。
@@ -205,8 +205,9 @@ SenseVoice のモデル取得に失敗した場合は、自動で whisper に切
 入れるVCを想定した既定なので、それ以外では必ず設定してください。
 | `mode` | `hybrid` | `hybrid`（VM連携・入退室検知で自動参加/退出）/ `conversation`（宅内常駐・参加判定なし）/ `spike`（録音テスト） |
 | `stt_location` | `worker` | hybrid時の文字起こし場所。`worker`（音声送信・VM側文字起こし）/ `ha`（宅内文字起こししてtranscriptだけ送信。統合0.1.3以上＋ワーカー更新が必要。ワーカー `stt_location: "ha"` 推奨） |
-| `stt_engine` | `sensevoice` | `sensevoice`（高速）/ `whisper`（精度優先の代替）/ `haas`（Haas-ja-v1.5、intended対応、amd64のみ） |
-| `haas_quant` | `q8_0` | `stt_engine: haas` のときだけ有効。`q8_0`（684MB）/ `q6_k`（536MB）/ `q5_k`（455MB）/ `q4_k`（379MB）。Pentium J4205級ではまず `q4_k` から測定推奨 |
+| `stt_engine` | `sensevoice` | `sensevoice`（高速）/ `whisper`（精度優先の代替）/ `haas`（Haas-ja-v1.5 ONNX int8、intended対応） |
+| `haas_quant` | `q8_0` | 廃止（アドオン側HaasのONNX int8化に伴い無視。ワーカー側Haasでのみ有効） |
+| `haas_threads` | `0` | Haas推論スレッド数。`0`=自動（最大4）、1〜8指定可。J4205級では4が目安 |
 | `haas_mode` | `intended` | `intended`（フィラー除去）/ `verbatim`（発話どおり） |
 | `whisper_model` | `small` | `stt_engine: whisper` のときだけ有効。`tiny`/`base`/`small`/`medium` |
 | `tts_engine` | `irodori` | `irodori`（宅内合成）/ `edge`（外部合成）/ `chibi`（宅内合成。hybrid時はtext返答を宅内合成） |
