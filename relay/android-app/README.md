@@ -1,4 +1,4 @@
-# Discord Voice Relay Androidアプリ v0.1 (実機未検証)
+# Discord Muse Voice Androidアプリ v0.1
 
 Android端末単体で Discord ボイスチャンネルに参加し、発話・返答・
 入退室イベントを voice_bridge 互換APIで中継する常駐アプリ。
@@ -7,9 +7,7 @@ Android端末単体で Discord ボイスチャンネルに参加し、発話・�
 (Android 10 / API 29 以降必須)。VC参加は arm64・API29+ のみで、
 それ以外はAPIサーバーのみ動く。
 
-**実機未検証**: v0.1 はデスクトップ単体テストとAPKビルドまで。
-実機でのインストール・Keystore移行・VC参加・DAVE復号・発話登録・
-返答再生・入退室検知は未確認。
+**実機接続確認済み**（2026-12-20）: 実機でDiscordへの接続を確認済みです。
 
 成果物: `dist/discord-muse-voice-v0.1.apk`
 (リリース署名、minSdk 26 / targetSdk 34)

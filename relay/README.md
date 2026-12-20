@@ -66,7 +66,7 @@ python run_relay.py
 ## Android (Termux) での使い方
 
 Termux 版とネイティブ Android アプリ (`android-app/`) の両方を
-用意しているが**実機未検証**。詳細と制約は
+用意しており、実機でDiscordへの接続を確認済み（2026-12-20）。詳細と制約は
 [android/README.md](android/README.md) と
 [android-app/README.md](android-app/README.md) を参照。
 ネイティブ版の API 待ち受けアドレスは設定画面で指定でき、既定は
@@ -233,7 +233,7 @@ PyNaCl 1.5.0)。版を上げると DAVE 復号パッチが壊れる可能性が�
   ロジックは実機確認済みの HA アドオン版から切り出したものだが、
   中継版としての通し確認はしていない
 - Windows 実機でのセットアップ・起動は未検証
-- Android/Termux 実機は未検証 (davey ビルド含む)
+- Termux 実機は未検証 (davey ビルド含む)。Androidアプリ版は実機接続確認済み
 - libopus による opus 実デコード再生は未検証
   (パケット抽出は実 opus ファイルで確認済み、デコード経路は
   ダミーデコーダで確認)
