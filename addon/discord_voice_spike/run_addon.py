@@ -53,7 +53,11 @@ def options_to_env(options: dict) -> dict[str, str]:
         "DISCORD_BOT_TOKEN": str(options.get("bot_token") or "").strip(),
         "VOICE_CHANNEL_ID": str(options.get("voice_channel_id") or "").strip(),
         "ALLOWED_USER_IDS": str(options.get("allowed_user_ids") or "").strip(),
+        "STT_LOCATION": str(options.get("stt_location") or "worker").strip(),
         "STT_ENGINE": str(options.get("stt_engine") or "sensevoice").strip(),
+        "HAAS_QUANT": str(options.get("haas_quant") or "q8_0").strip(),
+        "HAAS_MODE": str(options.get("haas_mode") or "intended").strip(),
+        "HAAS_MODEL_DIR": "/data/haas-model",
         "SENSEVOICE_MODEL_DIR": "/data/sensevoice-model",
         "WHISPER_MODEL": str(options.get("whisper_model") or "small").strip(),
         "WHISPER_MODEL_DIR": "/data/whisper-models",
@@ -163,8 +167,12 @@ def main() -> int:
             from cleanup import cleanup_unused_models
 
             cleanup_unused_models(
-                # hybridは宅内STT不使用のため none (両キャッシュ削除対象)
-                stt_engine="none" if mode == "hybrid" else env["STT_ENGINE"],
+                # hybrid+stt_location=worker は宅内STT不使用のため none
+                stt_engine=("none" if mode == "hybrid"
+                            and env["STT_LOCATION"] != "ha"
+                            else env["STT_ENGINE"]),
+                haas_dir=env["HAAS_MODEL_DIR"],
+                haas_quant=env["HAAS_QUANT"],
                 whisper_model=env["WHISPER_MODEL"],
                 whisper_dir=env["WHISPER_MODEL_DIR"],
                 sensevoice_dir=env["SENSEVOICE_MODEL_DIR"],

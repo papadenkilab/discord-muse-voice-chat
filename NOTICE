@@ -88,6 +88,14 @@ use, especially for commercial use.
   https://huggingface.co/FunAudioLLM/SenseVoiceSmall
 - Irodori-TTS and irodori-cpu (MIT):
   https://github.com/nyosegawa/irodori-cpu
+- speech.cpp (MIT): https://github.com/nyosegawa/speech.cpp
+  The HA addon image fetches the official v0.20.0 linux-x64 CPU
+  binary at image build time (SHA256-verified, amd64 only) for
+  Haas-ja-v1.5 transcription.
+- Haas-ja-v1.5 model (Apache-2.0, Third Intelligence; GGUF
+  conversion by sakasegawa): downloaded on first use from
+  https://huggingface.co/sakasegawa/Haas-ja-v1.5-GGUF
+  (pinned revision, SHA256-verified), not redistributed here.
 - Python dependencies installed from PyPI (discord.py, davey,
   discord-ext-voice-recv, PyNaCl, sherpa-onnx, faster-whisper,
   and the optional edge-tts which is GPL-3.0): each under its own

@@ -1448,3 +1448,123 @@ def test_note_voice_state_members_saw_empty():
     assert not bot._saw_empty
     bot.note_voice_state_members([member(99, bot=True)], bot_id=99)
     assert bot._saw_empty
+
+
+# -- HA側文字起こし (stt_location=ha / Haas) --
+
+def test_options_to_env_ha_stt():
+    env = run_addon.options_to_env(
+        {"stt_location": "ha", "stt_engine": "haas",
+         "haas_quant": "q4_k", "haas_mode": "verbatim"})
+    assert env["STT_LOCATION"] == "ha"
+    assert env["STT_ENGINE"] == "haas"
+    assert env["HAAS_QUANT"] == "q4_k"
+    assert env["HAAS_MODE"] == "verbatim"
+    env = run_addon.options_to_env({})
+    assert env["STT_LOCATION"] == "worker"
+    assert env["HAAS_QUANT"] == "q8_0"
+    assert env["HAAS_MODE"] == "intended"
+
+
+def test_haas_engine_worker_protocol(tmp_path, monkeypatch):
+    import io
+    import json as _json
+
+    model = tmp_path / stt.HAAS_FILES["q4_k"][0]
+    model.write_bytes(b"x")
+    monkeypatch.setattr(stt, "ensure_haas_model",
+                        lambda d, q: model)
+    sent = []
+
+    class FakeStdin(io.StringIO):
+        def write(self, s):
+            sent.append(s)
+            return super().write(s)
+
+    class FakeProc:
+        def __init__(self, argv, **kwargs):
+            self.argv = argv
+            self.stdin = FakeStdin()
+            self.stdout = io.StringIO(
+                _json.dumps({"type": "ready", "protocol": 4}) + "\n"
+                + _json.dumps({"type": "progress", "id": "1",
+                               "done": 0.5}) + "\n"
+                + _json.dumps({"type": "end", "id": "1",
+                               "text": "明日の天気は晴れです。",
+                               "stop": "complete"}) + "\n")
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    engine = stt.HaasEngine(str(tmp_path), "q4_k", "intended",
+                            popen=lambda argv, **kw: FakeProc(argv))
+    assert engine.name == "haas-q4_k-intended"
+    pcm = b"\x00\x10" * 48000  # 48kHz stereo 0.5秒分相当
+    assert engine.transcribe(pcm) == "明日の天気は晴れです。"
+    lines = [_json.loads(s) for s in sent]
+    assert lines[0]["type"] == "chunk"
+    assert lines[-1]["type"] == "transcribe"
+    assert lines[-1]["sample_rate"] == 16000
+    assert lines[-1]["transcript_mode"] == "intended"
+    engine.close()
+
+
+def test_transcript_post_and_fallback_on_400():
+    bot = make_bot()
+    bot.cfg.mode = "hybrid"
+    bot.cfg.stt_location = "ha"
+
+    class FakeEngine:
+        name = "haas-q8_0-intended"
+
+        def transcribe(self, pcm):
+            return "明日の天気は？"
+
+    bot.engine = FakeEngine()
+    posted = []
+
+    class FakeBridge:
+        async def post_transcript(self, name, seconds, text, **kw):
+            raise voice_bot.voice_bridge.VoiceBridgeError(
+                "HTTP 400", status=400)
+
+    bot.bridge = FakeBridge()
+
+    async def fake_post_audio(name, pcm, seconds, user_id=None):
+        posted.append((name, seconds, user_id))
+
+    bot.post_audio = fake_post_audio
+    pcm = b"\x00\x10" * 1920
+    asyncio.run(bot.handle_utterance(None, 10, pcm, time.monotonic()))
+    # 400拒否→音声フォールバックし、以後はtranscriptを試みない
+    assert posted and bot._transcript_rejected is True
+
+
+def test_transcript_post_success():
+    bot = make_bot()
+    bot.cfg.mode = "hybrid"
+    bot.cfg.stt_location = "ha"
+
+    class FakeEngine:
+        name = "sensevoice"
+
+        def transcribe(self, pcm):
+            return "こんにちは。"
+
+    bot.engine = FakeEngine()
+    got = {}
+
+    class FakeBridge:
+        async def post_transcript(self, name, seconds, text, **kw):
+            got.update(name=name, text=text, **kw)
+            return 42
+
+    bot.bridge = FakeBridge()
+    pcm = b"\x00\x10" * 1920
+    asyncio.run(bot.handle_utterance(None, 10, pcm, time.monotonic()))
+    assert got["text"] == "こんにちは。"
+    assert got["stt_engine"] == "sensevoice"
+    assert "42" in bot._session_utterance_ids

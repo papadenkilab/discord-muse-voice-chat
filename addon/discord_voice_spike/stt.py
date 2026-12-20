@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""文字起こしエンジン (SenseVoice / faster-whisper)。
+"""文字起こしエンジン (SenseVoice / faster-whisper / Haas)。
 
 - sensevoice (既定): sherpa-onnx の SenseVoice int8 モデル。非自己回帰で
   Whisper 系より桁違いに速い。モデル (約156MB) は初回起動時に公式
@@ -430,8 +430,11 @@ class WhisperEngine(_TranscribeDeadline):
 
 
 def load_engine(stt_engine: str, whisper_model: str, whisper_dir: str,
-                sensevoice_dir: str):
+                sensevoice_dir: str, haas_dir: str = "/data/haas-model",
+                haas_quant: str = "q8_0", haas_mode: str = "intended"):
     """設定に応じたエンジンを読み込む。失敗時は例外 (フォールバックなし)。"""
+    if stt_engine == "haas":
+        return HaasEngine(haas_dir, haas_quant, haas_mode)
     if stt_engine == "whisper":
         return WhisperEngine(whisper_model, whisper_dir)
     if stt_engine != "sensevoice":
@@ -441,3 +444,226 @@ def load_engine(stt_engine: str, whisper_model: str, whisper_dir: str,
             flush=True,
         )
     return SenseVoiceEngine(sensevoice_dir)
+
+
+# ---------------------------------------------------------------------------
+# Haas-ja-v1.5 (speech.cpp GGUF、intended/verbatim両対応)
+# ---------------------------------------------------------------------------
+# sherpa-onnx int8変換 (sakurasui) は decoder が verbatim 固定のため、
+# フィラー除去 intended を使うには speech.cpp GGUF が必要。speech.cpp
+# 公式バイナリは linux x64 のみ (arm64なし) のため、aarch64 では
+# 起動時に明示エラーにして呼び出し側で音声送信へ倒す。
+HAAS_REPO = "sakasegawa/Haas-ja-v1.5-GGUF"
+HAAS_REVISION = "ddee7137f2df76c246607664c136d2a29aba30a2"
+HAAS_FILES = {
+    "q8_0": ("Haas-629M-ja-v1.5-Q8_0.gguf", 683_840_800,
+             "33e969d6609e7f511b2bdadbbe32630ce86ec68f179c9d8ee51639d07aea294b"),
+    "q6_k": ("Haas-629M-ja-v1.5-Q6_K.gguf", 536_358_176,
+             "46d3563d5903d2fde20454fd3d61c630a9a45c5e682636fd55738da96c2dfca2"),
+    "q5_k": ("Haas-629M-ja-v1.5-Q5_K.gguf", 455_480_608,
+             "dcf8e22a351ea156bb48109c22c36e8f1b8c35c5669c5a3841679286b47e457d"),
+    "q4_k": ("Haas-629M-ja-v1.5-Q4_K.gguf", 379_360_544,
+             "7b3070e07c37450d1d66a9bf90d7edb7d753e653aa2f40038f57bb9fed594daf"),
+}
+HAAS_DOWNLOAD_DEADLINE_SECONDS = 3600.0
+
+
+def ensure_haas_model(model_dir: str | Path, quant: str) -> Path:
+    """Haas GGUF が無ければ初回ダウンロード (SHA256検証) して返す。"""
+    filename, size, sha = HAAS_FILES[quant]
+    model_dir = Path(model_dir)
+    path = model_dir / filename
+    if path.is_file() and path.stat().st_size == size \
+            and sha256_file(path, size + 1) == sha:
+        return path
+    model_dir.mkdir(parents=True, exist_ok=True)
+    url = (f"https://huggingface.co/{HAAS_REPO}/resolve/"
+           f"{HAAS_REVISION}/{filename}")
+    print(
+        f"[stt] Haas-ja-v1.5モデル ({quant}、約{size // (1024*1024)}MB) を"
+        f"ダウンロードします (初回のみ): {url}",
+        flush=True,
+    )
+    t0 = time.monotonic()
+    tmp = model_dir / f".download-{filename}"
+    try:
+        next_report = [64 * 1024 * 1024]
+
+        def progress(downloaded: int) -> None:
+            if downloaded >= next_report[0]:
+                print(
+                    f"[stt] ダウンロード中… {downloaded // (1024 * 1024)}MB"
+                    f" / {size // (1024 * 1024)}MB",
+                    flush=True,
+                )
+                next_report[0] += 64 * 1024 * 1024
+
+        downloaded = download_with_deadline(
+            url, tmp, max_bytes=size,
+            deadline_seconds=HAAS_DOWNLOAD_DEADLINE_SECONDS,
+            progress=progress,
+        )
+        if downloaded != size or sha256_file(tmp, size + 1) != sha:
+            raise RuntimeError("Haasモデルのサイズ/SHA256が一致しません")
+        tmp.replace(path)
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Haasモデルの取得に失敗しました: {e!r}。HAの"
+            "インターネット接続と空き容量を確認してアドオンを"
+            "再起動してください") from e
+    print(
+        f"[stt] Haasモデル準備完了 ({time.monotonic() - t0:.0f}秒、"
+        f"保存先 {path})",
+        flush=True,
+    )
+    return path
+
+
+def pcm_to_16k_mono_int16(pcm: bytes) -> bytes:
+    """48kHzステレオ16bit PCM → 16kHzモノラル16bit PCM。"""
+    mono = audioop.tomono(pcm, 2, 0.5, 0.5)
+    converted, _ = audioop.ratecv(mono, 2, 1, 48000, 16000, None)
+    return converted
+
+
+class HaasEngine(_TranscribeDeadline):
+    """speech.cpp worker (JSON Lines) 常駐でHaas-ja-v1.5を回す。"""
+
+    def __init__(self, model_dir: str, quant: str = "q8_0",
+                 mode: str = "intended", speech_bin: str | None = None,
+                 popen=None) -> None:
+        self._init_transcribe_lock()
+        import json as _json
+        import platform
+        import subprocess
+
+        self._json = _json
+        if quant not in HAAS_FILES:
+            quant = "q8_0"
+        if mode not in ("intended", "verbatim"):
+            mode = "intended"
+        self.name = f"haas-{quant}-{mode}"
+        self.mode = mode
+        machine = platform.machine().lower()
+        if popen is None and machine not in ("x86_64", "amd64"):
+            raise RuntimeError(
+                "Haas (speech.cpp) は linux x64 バイナリのみ配布のため"
+                f"このアーキテクチャ ({machine}) では使えません。"
+                "stt_engine を sensevoice/whisper にするか、"
+                "stt_location=worker にしてください")
+        path = ensure_haas_model(model_dir, quant)
+        binary = speech_bin or os.environ.get(
+            "SPEECH_BIN", "/usr/local/bin/speech")
+        threads = max(1, min(4, os.cpu_count() or 2))
+        print(
+            f"[stt] Haas-ja-v1.5 ({quant}/{mode}) を読み込み中 "
+            f"(speech worker、threads={threads})…",
+            flush=True,
+        )
+        t0 = time.monotonic()
+        # Botトークン等を子プロセスへ継承させない最小環境
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin",
+               "HOME": str(Path(model_dir).parent),
+               "LANG": "C.UTF-8"}
+        self._proc = (popen or subprocess.Popen)(
+            [binary, "worker", str(path), "--device", "cpu",
+             "--threads", str(threads),
+             "--transcript-mode", mode],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env=env, text=True,
+            encoding="utf-8", bufsize=1,
+        )
+        self._seq = 0
+        ready = self._read_message(timeout=600.0)
+        if not ready or ready.get("type") != "ready":
+            self.close()
+            raise RuntimeError(
+                f"speech worker が起動しませんでした: {ready!r}")
+        print(
+            f"[stt] Haas-ja-v1.5読み込み完了 "
+            f"({time.monotonic() - t0:.1f}秒、{mode})",
+            flush=True,
+        )
+
+    def _read_message(self, timeout: float):
+        result: dict = {}
+
+        def run() -> None:
+            try:
+                line = self._proc.stdout.readline()
+                result["value"] = (
+                    self._json.loads(line) if line.strip() else None)
+            except BaseException as e:  # noqa: BLE001
+                result["error"] = e
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        if thread.is_alive():
+            raise TimeoutError("speech worker の応答が期限を超えました")
+        if "error" in result:
+            raise RuntimeError(
+                f"speech worker の応答を読めません: {result['error']!r}")
+        return result.get("value")
+
+    def transcribe(self, pcm: bytes) -> str:
+        return self._run_transcribe(
+            lambda: self._transcribe_inner(pcm), len(pcm))
+
+    def _transcribe_inner(self, pcm: bytes) -> str:
+        import base64
+
+        if self._proc.poll() is not None:
+            raise RuntimeError("speech worker が終了しています")
+        self._seq += 1
+        rid = str(self._seq)
+        mono = pcm_to_16k_mono_int16(pcm)
+        # chunkは1MB程度ずつ (base64で約1.33倍)
+        seq = 0
+        for off in range(0, max(len(mono), 1), 512 * 1024):
+            chunk = mono[off:off + 512 * 1024]
+            self._proc.stdin.write(self._json.dumps({
+                "type": "chunk", "id": rid, "seq": seq,
+                "pcm": base64.b64encode(chunk).decode("ascii"),
+            }) + "\n")
+            seq += 1
+        self._proc.stdin.write(self._json.dumps({
+            "type": "transcribe", "id": rid, "sample_rate": 16000,
+            "transcript_mode": self.mode,
+        }) + "\n")
+        self._proc.stdin.flush()
+        deadline = time.monotonic() + transcribe_timeout_for(len(pcm))
+        while True:
+            msg = self._read_message(
+                timeout=max(1.0, deadline - time.monotonic()))
+            if msg is None:
+                raise RuntimeError("speech worker が応答せず終了しました")
+            if str(msg.get("id")) != rid:
+                continue
+            if msg.get("type") == "progress":
+                continue
+            if msg.get("type") == "end":
+                return str(msg.get("text") or "").strip()
+            if msg.get("type") in ("error", "cancelled", "fatal"):
+                raise RuntimeError(
+                    f"Haas文字起こしエラー: {msg.get('error') or msg}")
+            # chunk等は読み飛ばす
+
+    def close(self) -> None:
+        proc = getattr(self, "_proc", None)
+        if proc is None:
+            return
+        self._proc = None
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except OSError:
+                pass

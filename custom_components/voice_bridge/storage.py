@@ -557,7 +557,8 @@ class VoiceBridgeStore:
             item.pop("delivery", None)
         if "user_id" in item:
             item["user_id"] = sanitize_user_id(item["user_id"])
-        for key, limit in (("name", 200), ("text", 2000), ("type", 100)):
+        for key, limit in (("name", 200), ("text", 2000), ("type", 100),
+                           ("stt_engine", 100)):
             if key in item and item[key] is not None:
                 item[key] = str(item[key])[:limit]
         # Idempotency keys / in_reply_to from a damaged index: keep
@@ -1021,6 +1022,64 @@ class VoiceBridgeStore:
             "utterances", data, meta, ext, content_type
         )
 
+    def add_utterance_text(
+        self,
+        text: str,
+        name: str,
+        seconds: float,
+        client_id: str | None = None,
+        user_id: object = None,
+        idempotency_key: str | None = None,
+        stt_engine: str | None = None,
+    ) -> dict:
+        """Store a transcript-only utterance (transcribed on HA side).
+
+        No audio file: filename is None, delivery="text". The worker
+        reads ``text`` from the listing and skips its own STT.
+        """
+        text = str(text or "").strip()
+        if not text:
+            raise StorageError("text utterance is empty")
+        key = resolve_idempotency_key(client_id, idempotency_key)
+        existing = self._existing_for_key("utterances", key)
+        if existing is not None:
+            return existing
+        self._check_open()
+        with self._lock:
+            if self._prune("utterances"):
+                self._save_best_effort()
+            existing = self._find_by_idempotency_key("utterances", key)
+            if existing is not None:
+                return self._public("utterances", existing)
+            item = {
+                "id": self._next_id("utterances"),
+                "created_at": _now_iso(),
+                "ts": time.time(),
+                "filename": None,
+                "content_type": "text/plain",
+                "delivery": "text",
+                "text": text[:2000],
+                "name": str(name)[:200],
+                "user_id": sanitize_user_id(user_id),
+                "seconds": sanitize_seconds(seconds),
+                "stt_engine": str(stt_engine or "")[:100],
+                **self._key_meta(key),
+            }
+            self._index["utterances"].append(item)
+            self._prune("utterances")
+            try:
+                self._save()
+            except OSError as err:
+                self._index["utterances"] = [
+                    i for i in self._index["utterances"]
+                    if i["id"] != item["id"]
+                ]
+                raise StorageWriteError(
+                    f"could not persist index: {err}") from err
+            result = self._public("utterances", item)
+        self._notify("utterances")
+        return result
+
     def add_reply(
         self,
         data: bytes,
@@ -1227,8 +1286,16 @@ class VoiceBridgeStore:
             out["name"] = str(item.get("name", ""))[:200]
             out["user_id"] = sanitize_user_id(item.get("user_id"))
             out["seconds"] = sanitize_seconds(item.get("seconds", 0))
-            out["filename"] = item.get("filename") or f"{item['id']}.wav"
-            out["content_type"] = item.get("content_type") or "audio/wav"
+            if item.get("delivery") == "text":
+                out["delivery"] = "text"
+                out["text"] = str(item.get("text", ""))[:2000]
+                out["stt_engine"] = str(item.get("stt_engine", ""))[:100]
+                out["filename"] = None
+                out["content_type"] = "text/plain"
+            else:
+                out["delivery"] = "audio"
+                out["filename"] = item.get("filename") or f"{item['id']}.wav"
+                out["content_type"] = item.get("content_type") or "audio/wav"
         elif kind == "replies":
             out["text"] = str(item.get("text", ""))[:2000]
             out["in_reply_to"] = item.get("in_reply_to")

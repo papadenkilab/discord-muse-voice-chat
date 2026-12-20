@@ -505,6 +505,14 @@ class Config:
             pick("STARTUP_JOINED_MAX_AGE_SECONDS",
                  "startup_joined_max_age_seconds", "600"),
             600.0, 0.0, 86400.0, "startup_joined_max_age_seconds")
+        # ha: 文字起こしはHAアドオン側 (transcript発話)。ワーカーは
+        # STTをロードせず、音声発話が来た場合だけ遅延ロードする
+        self.stt_location = pick(
+            "STT_LOCATION", "stt_location", "worker").lower()
+        if self.stt_location not in ("worker", "ha"):
+            log(f"stt_location={self.stt_location!r} は不正なため "
+                "worker として扱います")
+            self.stt_location = "worker"
         self.stt_engine = pick("STT_ENGINE", "stt_engine", "sensevoice").lower()
         if self.stt_engine not in ("sensevoice", "whisper"):
             log(f"stt_engine={self.stt_engine!r} は不正なため "
@@ -2713,10 +2721,15 @@ class HybridWorker:
             return self.cfg.poll_interval
         return getattr(self.cfg, "idle_poll_interval", 5.0)
 
+    def _ha_stt(self) -> bool:
+        return getattr(self.cfg, "stt_location", "worker") == "ha"
+
     def _engines_loaded(self) -> bool:
+        need_stt = not self._ha_stt()
         if self._use_text_delivery():
-            return self.stt_engine is not None
-        return self.stt_engine is not None and self.tts_engine is not None
+            return self.stt_engine is not None or not need_stt
+        return (self.stt_engine is not None or not need_stt) \
+            and self.tts_engine is not None
 
     def activate(self) -> dict:
         """joined時: STT/TTSを遅延ロードしてアクティブ化する。
@@ -2741,7 +2754,9 @@ class HybridWorker:
             return stages
         cfg = self.cfg
         # 挨拶先行投稿でTTSだけロード済みの場合など、不足分だけロードする
-        need_stt = self.stt_engine is None
+        # stt_location=ha では宅内文字起こしのためSTTをロードしない
+        # (音声発話が来たら ensure_stt_loaded で遅延ロード)
+        need_stt = self.stt_engine is None and not self._ha_stt()
         # text配送では宅内合成のためワーカーTTSをロードしない
         need_tts = self.tts_engine is None and not self._use_text_delivery()
 
@@ -2983,6 +2998,23 @@ class HybridWorker:
             + f"{len(text)}文字" + ("" if ok else " (投稿失敗)"))
         content_log(f"文投稿 挨拶(キャッシュ): 「{text}」")
         return ok, len(data)
+
+    def ensure_stt_loaded(self) -> float:
+        """STTだけ遅延ロードする (stt_location=ha で音声発話が来た場合)。"""
+        if self.stt_engine is not None:
+            return 0.0
+        cfg = self.cfg
+        t0 = time.monotonic()
+        try:
+            engine = self.stt_loader(
+                cfg.stt_engine, cfg.whisper_model, cfg.whisper_dir,
+                cfg.sensevoice_dir,
+            )
+        except Exception:
+            self.stt_engine = None
+            raise
+        self.stt_engine = engine
+        return time.monotonic() - t0
 
     def prepare_fillers(self) -> float:
         """相槌音声を事前合成してキャッシュする (museモードのみ)。
@@ -3394,62 +3426,89 @@ class HybridWorker:
         # 段階計測の起点は発話受信時点 (エンジンロード分も含める)
         detected_at = time.monotonic()
         activation = self.activate() if not self.active else None
-        t0 = time.monotonic()
-        audio_data = self.client.download_utterance(item["id"])
-        download_sec = time.monotonic() - t0
-        audio_format = detect_utterance_format(audio_data)
-        if audio_format == "opus":
-            decoded = decode_opus_utterance(audio_data)
-            if decoded is None:
-                # デコードできない発話は再試行しても直らないため捨てる
-                log(f"発話 id={uid}: opusをデコードできないため"
+        transcript = None
+        if item.get("delivery") == "text":
+            transcript = str(item.get("text") or "").strip()
+        if transcript is not None:
+            # HA側で文字起こし済み: ダウンロードもSTTもしない
+            download_sec = 0.0
+            stt_sec = 0.0
+            audio_data = b""
+            wav_data = b""
+            engine_name = str(item.get("stt_engine") or "ha")[:100]
+            log(f"発話 id={uid}: transcript受信 "
+                f"({engine_name}、{len(transcript)}文字、"
+                "ワーカーSTTなし)")
+            text_raw = transcript[:MAX_TRANSCRIPT_CHARS * 2]
+            text = apply_corrections(
+                text_raw,
+                getattr(self.cfg, "corrections", DEFAULT_CORRECTIONS))
+            if len(text) > MAX_TRANSCRIPT_CHARS:
+                log(f"文字起こしが上限 {MAX_TRANSCRIPT_CHARS} 文字を"
+                    "超えたため切り詰めます")
+                text = text[:MAX_TRANSCRIPT_CHARS]
+            if text != text_raw:
+                log(f"文字起こし補正: 適用しました "
+                    f"({len(text_raw)}文字→{len(text)}文字)")
+                content_log(f"文字起こし補正: 「{text_raw}」→「{text}」")
+        else:
+            t0 = time.monotonic()
+            audio_data = self.client.download_utterance(item["id"])
+            download_sec = time.monotonic() - t0
+            audio_format = detect_utterance_format(audio_data)
+            if audio_format == "opus":
+                decoded = decode_opus_utterance(audio_data)
+                if decoded is None:
+                    # デコードできない発話は再試行しても直らないため捨てる
+                    log(f"発話 id={uid}: opusをデコードできないため"
+                        "この発話を処理しません "
+                        f"(受信 {len(audio_data) / 1024:.1f}KB)")
+                    self.processed_utterances.add(uid)
+                    return True
+                log(f"発話 id={uid}: opus受信 "
+                    f"{len(audio_data) / 1024:.1f}KB "
+                    f"(ダウンロード {download_sec:.1f}秒)")
+                wav_data = decoded
+            elif audio_format == "wav":
+                wav_data = audio_data
+            else:
+                log(f"発話 id={uid}: 未対応の音声形式のため"
                     "この発話を処理しません "
                     f"(受信 {len(audio_data) / 1024:.1f}KB)")
                 self.processed_utterances.add(uid)
                 return True
-            log(f"発話 id={uid}: opus受信 "
-                f"{len(audio_data) / 1024:.1f}KB "
-                f"(ダウンロード {download_sec:.1f}秒)")
-            wav_data = decoded
-        elif audio_format == "wav":
-            wav_data = audio_data
-        else:
-            log(f"発話 id={uid}: 未対応の音声形式のため"
-                "この発話を処理しません "
-                f"(受信 {len(audio_data) / 1024:.1f}KB)")
-            self.processed_utterances.add(uid)
-            return True
-        t0 = time.monotonic()
-        pcm, rate, channels = wav_bytes_to_pcm(wav_data)
-        direct = getattr(self.stt_engine, "transcribe_16k_mono", None)
-        try:
-            if rate == 16000 and channels == 1 and callable(direct):
-                # 既に16kHzモノラル: 48kHzステレオへの往復変換を省く
-                text_raw = direct(pcm).strip()
-            else:
-                text_raw = self.stt_engine.transcribe(
-                    wav_bytes_to_pcm48k_stereo(wav_data)).strip()
-        except TimeoutError:
-            # 文字起こし期限超過: 再試行しても同じく固まる可能性が
-            # 高いため、この発話は捨てて次へ進む (常駐を止めない)
-            log(f"発話 id={uid}: 文字起こしが期限を超えたため"
-                "この発話を処理しません")
-            self.processed_utterances.add(uid)
-            return True
-        if len(text_raw) > MAX_TRANSCRIPT_CHARS * 2:
-            text_raw = text_raw[:MAX_TRANSCRIPT_CHARS * 2]
-        # 明らかな誤認識だけ辞書補正してからClaudeへ渡す
-        text = apply_corrections(
-            text_raw, getattr(self.cfg, "corrections", DEFAULT_CORRECTIONS))
-        if len(text) > MAX_TRANSCRIPT_CHARS:
-            log(f"文字起こしが上限 {MAX_TRANSCRIPT_CHARS} 文字を"
-                "超えたため切り詰めます")
-            text = text[:MAX_TRANSCRIPT_CHARS]
-        if text != text_raw:
-            log(f"文字起こし補正: 適用しました "
-                f"({len(text_raw)}文字→{len(text)}文字)")
-            content_log(f"文字起こし補正: 「{text_raw}」→「{text}」")
-        stt_sec = time.monotonic() - t0
+            t0 = time.monotonic()
+            pcm, rate, channels = wav_bytes_to_pcm(wav_data)
+            self.ensure_stt_loaded()
+            direct = getattr(self.stt_engine, "transcribe_16k_mono", None)
+            try:
+                if rate == 16000 and channels == 1 and callable(direct):
+                    # 既に16kHzモノラル: 48kHzステレオへの往復変換を省く
+                    text_raw = direct(pcm).strip()
+                else:
+                    text_raw = self.stt_engine.transcribe(
+                        wav_bytes_to_pcm48k_stereo(wav_data)).strip()
+            except TimeoutError:
+                # 文字起こし期限超過: 再試行しても同じく固まる可能性が
+                # 高いため、この発話は捨てて次へ進む (常駐を止めない)
+                log(f"発話 id={uid}: 文字起こしが期限を超えたため"
+                    "この発話を処理しません")
+                self.processed_utterances.add(uid)
+                return True
+            if len(text_raw) > MAX_TRANSCRIPT_CHARS * 2:
+                text_raw = text_raw[:MAX_TRANSCRIPT_CHARS * 2]
+            # 明らかな誤認識だけ辞書補正してからClaudeへ渡す
+            text = apply_corrections(
+                text_raw, getattr(self.cfg, "corrections", DEFAULT_CORRECTIONS))
+            if len(text) > MAX_TRANSCRIPT_CHARS:
+                log(f"文字起こしが上限 {MAX_TRANSCRIPT_CHARS} 文字を"
+                    "超えたため切り詰めます")
+                text = text[:MAX_TRANSCRIPT_CHARS]
+            if text != text_raw:
+                log(f"文字起こし補正: 適用しました "
+                    f"({len(text_raw)}文字→{len(text)}文字)")
+                content_log(f"文字起こし補正: 「{text_raw}」→「{text}」")
+            stt_sec = time.monotonic() - t0
         if not text:
             log(f"発話 id={uid}: 空の文字起こしのため返答しません "
                 f"(受信 {len(audio_data) / 1024:.1f}KB、"
@@ -4578,6 +4637,16 @@ def self_test() -> int:
     worker.active = True
     worker.handle_utterance({"id": 2, "name": "tester", "seconds": 0.5})
     assert len(worker.client.replies) == 2  # 空文字起こしは返答なし
+    # transcript発話 (HA側文字起こし): ダウンロードもSTTもしない
+    worker.stt_engine = None
+    downloads_before = list(worker.client.downloads)
+    worker.handle_utterance({
+        "id": 3, "name": "tester", "seconds": 1.0,
+        "delivery": "text", "text": "宅内で起こしました。",
+        "stt_engine": "haas-q8_0-intended"})
+    assert worker.client.downloads == downloads_before
+    assert worker.client.replies[-1] == (
+        "「宅内で起こしました。」と聞こえました。", 3)
     if shutil.which("ffmpeg"):
         # 返答はopus化されて送られている (wav 96KB弱 → 数KB)
         assert all(suffix == ".opus" for suffix, _

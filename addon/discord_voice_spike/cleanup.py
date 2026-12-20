@@ -7,6 +7,8 @@
   - stt_engine=sensevoice: whisper キャッシュを全削除
   - stt_engine=whisper: SenseVoice キャッシュを削除し、whisper は
     選択中サイズ以外を削除
+  - stt_engine=haas: SenseVoice・whisper を削除し、Haas は選択中
+    量子化以外を削除
   - tts_engine=edge: irodori キャッシュを全削除
   - tts_engine=irodori: 選択中 irodori_model 以外を削除
 - どのモデルか判定できないファイル・フォルダは消さない (安全側)。
@@ -43,6 +45,14 @@ _WHISPER_RE = re.compile(
 
 # SenseVoice キャッシュ内の既知ファイル (stt.py が置くものだけ)
 _SENSEVOICE_FILES = ("model.int8.onnx", "tokens.txt", ".download.tar.bz2")
+
+# Haas キャッシュ内の既知ファイル (stt.py が置くものだけ)
+_HAAS_FILES = {
+    "q8_0": "Haas-629M-ja-v1.5-Q8_0.gguf",
+    "q6_k": "Haas-629M-ja-v1.5-Q6_K.gguf",
+    "q5_k": "Haas-629M-ja-v1.5-Q5_K.gguf",
+    "q4_k": "Haas-629M-ja-v1.5-Q4_K.gguf",
+}
 
 
 def classify_irodori_dir(name: str) -> str | None:
@@ -127,6 +137,25 @@ def _cleanup_sensevoice(sensevoice_dir: Path, freed: list[int]) -> None:
         pass
 
 
+def _cleanup_haas(haas_dir: Path, keep_quant: str | None,
+                  freed: list[int]) -> None:
+    if not haas_dir.is_dir():
+        return
+    for quant, name in _HAAS_FILES.items():
+        if keep_quant is not None and quant == keep_quant:
+            continue
+        p = haas_dir / name
+        if p.is_file():
+            _remove(p, f"Haasモデル {quant}", freed)
+    for p in haas_dir.glob(".download-*"):
+        if p.is_file():
+            _remove(p, "Haasモデル (未完了ダウンロード)", freed)
+    try:
+        haas_dir.rmdir()
+    except OSError:
+        pass
+
+
 def cleanup_unused_models(
     *,
     stt_engine: str,
@@ -136,6 +165,8 @@ def cleanup_unused_models(
     tts_engine: str,
     irodori_model: str,
     irodori_home: str | Path,
+    haas_dir: str | Path = "/data/haas-model",
+    haas_quant: str = "q8_0",
 ) -> int:
     """使っていないモデルキャッシュを削除し、解放したバイト数を返す。
 
@@ -143,14 +174,21 @@ def cleanup_unused_models(
     """
     freed = [0]
     try:
-        if stt_engine == "none":  # hybrid: 宅内STT不使用
+        if stt_engine == "none":  # hybrid+worker: 宅内STT不使用
             _cleanup_sensevoice(Path(sensevoice_dir), freed)
             _cleanup_whisper(Path(whisper_dir), None, freed)
+            _cleanup_haas(Path(haas_dir), None, freed)
+        elif stt_engine == "haas":
+            _cleanup_sensevoice(Path(sensevoice_dir), freed)
+            _cleanup_whisper(Path(whisper_dir), None, freed)
+            _cleanup_haas(Path(haas_dir), haas_quant, freed)
         elif stt_engine == "whisper":
             _cleanup_sensevoice(Path(sensevoice_dir), freed)
             _cleanup_whisper(Path(whisper_dir), whisper_model, freed)
+            _cleanup_haas(Path(haas_dir), None, freed)
         else:  # sensevoice (不明値も stt.py と同じく sensevoice 扱い)
             _cleanup_whisper(Path(whisper_dir), None, freed)
+            _cleanup_haas(Path(haas_dir), None, freed)
 
         models_dir = (
             Path(irodori_home) / ".cache" / "speech.cpp" / "models"

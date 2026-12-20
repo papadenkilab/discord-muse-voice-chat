@@ -20,3 +20,15 @@ configuration:
   chibi_voice:
     name: chibiの声
     description: tts_engine=chibi のときの声（mio / yamato）。
+  stt_location:
+    name: 文字起こしの場所
+    description: hybrid時の文字起こし。worker（既定、音声を送ってVM側で文字起こし）/ ha（宅内で文字起こししてテキストだけ送信。統合0.1.3以上とワーカー更新が必要）。
+  stt_engine:
+    name: 文字起こしエンジン
+    description: sensevoice（高速）/ whisper（精度優先）/ haas（Haas-ja-v1.5、intended対応、amd64のみ、初回に約380〜684MBダウンロード）。
+  haas_quant:
+    name: Haasモデル量子化
+    description: q8_0（684MB、精度優先）/ q6_k（536MB）/ q5_k（455MB）/ q4_k（379MB、軽量）。低性能CPUではq4_kから試してください。
+  haas_mode:
+    name: Haas文字起こしモード
+    description: intended（既定、フィラー除去）/ verbatim（発話どおり）。

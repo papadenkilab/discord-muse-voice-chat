@@ -776,7 +776,7 @@ def test_manifest_no_placeholder_documentation():
     assert manifest["documentation"] == \
         "https://github.com/papadenkilab/discord-muse-voice-chat"
     assert manifest["iot_class"] == "local_push"
-    assert manifest["version"] == "0.1.2"
+    assert manifest["version"] == "0.1.3"
 
 
 def test_opus_utterance_round_trip(tmp_path):
@@ -826,3 +826,37 @@ def test_reply_text_persistence_across_reopen(tmp_path):
     assert items[0]["id"] == item["id"]
     assert items[0]["delivery"] == "text"
     assert items[0]["filename"] is None
+
+
+def test_utterance_text_roundtrip(store):
+    item = store.add_utterance_text(
+        "明日の天気は？", "alice", 1.5, user_id="123",
+        idempotency_key="addon-text1", stt_engine="haas-q8_0-intended")
+    assert item["delivery"] == "text"
+    assert item["filename"] is None
+    assert item["content_type"] == "text/plain"
+    assert item["text"] == "明日の天気は？"
+    assert item["stt_engine"] == "haas-q8_0-intended"
+    assert item["user_id"] == "123"
+    assert store.file_path("utterances", item["id"]) is None
+    items, _ = store.list_after("utterances", "0")
+    assert items[-1]["delivery"] == "text"
+    assert items[-1]["text"] == "明日の天気は？"
+    again = store.add_utterance_text(
+        "明日の天気は？", "alice", 1.5,
+        idempotency_key="addon-text1")
+    assert again["id"] == item["id"]
+    with pytest.raises(StorageError):
+        store.add_utterance_text("  ", "alice", 1.0)
+
+
+def test_utterance_text_persistence_across_reopen(tmp_path):
+    store = VoiceBridgeStore(tmp_path)
+    item = store.add_utterance_text("テストです。", "bob", 2.0,
+                                    stt_engine="sensevoice")
+    reopened = VoiceBridgeStore(tmp_path)
+    items, _ = reopened.list_after("utterances", "0")
+    assert items[0]["id"] == item["id"]
+    assert items[0]["delivery"] == "text"
+    assert items[0]["filename"] is None
+    assert items[0]["stt_engine"] == "sensevoice"

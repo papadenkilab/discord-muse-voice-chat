@@ -79,6 +79,7 @@ Silero判定（発話区切りと共有する1モデル）も要求し、非音�
 | `sensevoice`（既定） | 約1秒（返答まで5〜7.5秒、うちTTSが4〜6秒） | 良好 | SenseVoice int8。初回にモデル約156MBをダウンロード |
 | `whisper` + `small` | 12〜24秒（返答まで17〜29秒） | そこそこ | 遅すぎて会話にならない |
 | `whisper` + `base` | 約4秒（返答まで約9秒） | 微妙（早口が崩れる） | |
+| `haas` | 要実測（VM・q4_kで6.7秒音声を約2.1秒） | Haas-ja-v1.5（CER約5.1%公称） | speech.cpp GGUF。`haas_mode: intended`（既定）でフィラー除去、`verbatim` で発話どおり。初回にモデル379〜684MBをダウンロード（SHA256検証）。**amd64のみ**（speech.cpp公式バイナリにarm64版なし。aarch64では音声送信へフォールバック） |
 
 SenseVoice のモデル取得に失敗した場合は、自動で whisper に切り替えず
 エラーで止まります（原因が隠れるため）。ログを確認してください。
@@ -111,7 +112,7 @@ SenseVoice のモデル取得に失敗した場合は、自動で whisper に切
 
 ## プライバシーについて（重要）
 
-- 音声の文字起こしは **HA宅内で完結** します（SenseVoice / faster-whisper、外部送信なし）
+- 音声の文字起こしは **HA宅内で完結** します（SenseVoice / faster-whisper / Haas、外部送信なし）
 - 読み上げは既定の irodori なら **宅内で完結** します（外部送信なし）
 - `tts_engine: edge` の場合、読み上げ文は **edge-tts（Microsoftのオンラインサービス）へ送信** されます
 - 既定の返答は発話内容を含まない相槌（「はい、聞こえました」等）だけです。
@@ -203,7 +204,10 @@ SenseVoice のモデル取得に失敗した場合は、自動で whisper に切
 います。未設定の場合は起動ログに警告が出ます。信頼できる人だけが
 入れるVCを想定した既定なので、それ以外では必ず設定してください。
 | `mode` | `hybrid` | `hybrid`（VM連携・入退室検知で自動参加/退出）/ `conversation`（宅内常駐・参加判定なし）/ `spike`（録音テスト） |
-| `stt_engine` | `sensevoice` | `sensevoice`（高速）/ `whisper`（精度優先の代替） |
+| `stt_location` | `worker` | hybrid時の文字起こし場所。`worker`（音声送信・VM側文字起こし）/ `ha`（宅内文字起こししてtranscriptだけ送信。統合0.1.3以上＋ワーカー更新が必要。ワーカー `stt_location: "ha"` 推奨） |
+| `stt_engine` | `sensevoice` | `sensevoice`（高速）/ `whisper`（精度優先の代替）/ `haas`（Haas-ja-v1.5、intended対応、amd64のみ） |
+| `haas_quant` | `q8_0` | `stt_engine: haas` のときだけ有効。`q8_0`（684MB）/ `q6_k`（536MB）/ `q5_k`（455MB）/ `q4_k`（379MB）。Pentium J4205級ではまず `q4_k` から測定推奨 |
+| `haas_mode` | `intended` | `intended`（フィラー除去）/ `verbatim`（発話どおり） |
 | `whisper_model` | `small` | `stt_engine: whisper` のときだけ有効。`tiny`/`base`/`small`/`medium` |
 | `tts_engine` | `irodori` | `irodori`（宅内合成）/ `edge`（外部合成）/ `chibi`（宅内合成。hybrid時はtext返答を宅内合成） |
 | `chibi_voice` | `mio` | `tts_engine: chibi` のときの声（`mio` / `yamato`） |
@@ -229,8 +233,8 @@ SenseVoice のモデル取得に失敗した場合は、自動で whisper に切
 - `stt_engine: sensevoice` のとき whisper のキャッシュを全削除。
   `whisper` のときは SenseVoice のキャッシュを削除し、whisper は
   選択中サイズ以外を削除
-- `mode: hybrid` のとき SenseVoice・whisper・irodori の全キャッシュを削除
-  （残したい場合は `cleanup_unused_models: false`）。
+- `mode: hybrid` かつ `stt_location: worker` のとき SenseVoice・whisper・Haas・irodori の全キャッシュを削除
+  （残したい場合は `cleanup_unused_models: false`）。`stt_location: ha` のときは選択中STTのキャッシュを残します
 - `tts_engine: edge` のとき irodori のキャッシュを全削除。
   `irodori` のときは選択中 `irodori_model` 以外を削除
 - どのモデルか判定できないファイルは消しません（安全側）
@@ -267,7 +271,7 @@ APIを使う `hassio_api` とは別物です。voice_bridge APIは管理者限�
 1. Botの追加権限は不要です（VC用の表示／接続／発言／ボイスアクティビティのみ）
 2. 設定で `mode: hybrid`（既定）を確認して保存・開始する。
    家族以外が入れるVCでは `allowed_user_ids` も設定してください。
-   `stt_engine` 等のSTT設定は無視されます。`tts_engine: chibi` の場合だけ、ワーカーのtext返答（ワーカー側 `reply_delivery: "text"`、統合0.1.2以上）を宅内で合成します。それ以外のTTS設定は無視されます。
+   `stt_location: worker`（既定）では `stt_engine` 等のSTT設定は無視されます。`stt_location: ha` にすると宅内で文字起こししてtranscriptだけを送ります（統合0.1.3以上＋ワーカー更新が必要。旧統合ではHTTP 400を検知して音声送信へフォールバック）。`tts_engine: chibi` の場合だけ、ワーカーのtext返答（ワーカー側 `reply_delivery: "text"`、統合0.1.2以上）を宅内で合成します。それ以外のTTS設定は無視されます。
    cleanup有効だとSTT/TTS両キャッシュが削除されるので、残したい場合は
    `cleanup_unused_models: false` にしてください
 3. BotはVCに常駐しません。対象VCにBot以外のメンバーが入るとBotも参加し、

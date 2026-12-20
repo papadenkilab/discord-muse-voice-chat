@@ -29,6 +29,23 @@ RUN set -eu; \
     rm -rf /tmp/irodori.tar.gz "/tmp/irodori-cpu-0.2.0-linux-${IRODORI_ARCH}"; \
     /usr/local/bin/irodori-cpu --version
 
+# speech.cpp: Haas-ja-v1.5 (stt_engine=haas、intended対応) 用。
+# 公式バイナリは linux x64 のみのため amd64 だけ同梱する
+# (aarch64 では Haas 選択時に起動ログで案内し音声送信へ倒す)。
+# SHA256 は公式リリース v0.20.0 の digest と一致確認済み
+RUN set -eu; \
+    if [ "$TARGETARCH" = "amd64" ]; then \
+      curl -fsSL --max-time 300 -o /tmp/speech.zip \
+        "https://github.com/nyosegawa/speech.cpp/releases/download/v0.20.0/speech-0.20.0-linux-x64-cpu.zip"; \
+      echo "656efca32843612ef119de566b90fbe0599b9d451b647144cdb102903b2ac7e9  /tmp/speech.zip" | sha256sum -c -; \
+      python3 -c "import zipfile; zipfile.ZipFile('/tmp/speech.zip').extract('speech', '/tmp/speech-bin')"; \
+      install -m 0755 /tmp/speech-bin/speech /usr/local/bin/speech; \
+      rm -rf /tmp/speech.zip /tmp/speech-bin; \
+      /usr/local/bin/speech --version; \
+    else \
+      echo "speech.cpp: $TARGETARCH 向けバイナリが無いため同梱しません (Haas不可)"; \
+    fi
+
 WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt

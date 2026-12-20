@@ -492,6 +492,30 @@ class Config:
         self.stt_engine = (
             os.environ.get("STT_ENGINE", "sensevoice").strip().lower() or "sensevoice"
         )
+        # hybrid時の文字起こし場所: worker (既定、音声送信) / ha
+        # (宅内で文字起こししてtranscriptだけ送信)
+        self.stt_location = (
+            os.environ.get("STT_LOCATION", "worker").strip().lower()
+            or "worker"
+        )
+        if self.stt_location not in ("worker", "ha"):
+            print(
+                f"[voice-bot] stt_location='{self.stt_location}' は"
+                "不明な値です。worker として扱います",
+                flush=True,
+            )
+            self.stt_location = "worker"
+        self.haas_quant = (
+            os.environ.get("HAAS_QUANT", "q8_0").strip().lower() or "q8_0"
+        )
+        self.haas_mode = (
+            os.environ.get("HAAS_MODE", "intended").strip().lower()
+            or "intended"
+        )
+        if self.haas_mode not in ("intended", "verbatim"):
+            self.haas_mode = "intended"
+        self.haas_dir = os.environ.get(
+            "HAAS_MODEL_DIR", "/data/haas-model")
         self.whisper_model = os.environ.get("WHISPER_MODEL", "small").strip() or "small"
         self.model_dir = os.environ.get("WHISPER_MODEL_DIR", "/data/whisper-models")
         self.sensevoice_dir = os.environ.get(
@@ -665,6 +689,7 @@ class VoiceBot:
         # opus発話がHTTP 400で拒否されたら、以後はwavで送る
         # (旧統合対策。統合更新後はアドオン再起動でopusに戻る)
         self._opus_utterance_rejected = False
+        self._transcript_rejected = False
 
     # -- hybrid入退室判定 (モック確認できるよう純粋関数に分離) --
     @staticmethod
@@ -1058,9 +1083,15 @@ class VoiceBot:
         if self.cfg.mode == "hybrid":
             # 話者名・ユーザーIDはログに出さない (APIへだけ送る。
             # IDはVMワーカーの許可リストID方式判定用)
-            print(f"[voice-bot] {seconds:.1f}秒の発話 → voice_bridgeへ送信", flush=True)
             if self.cfg.debug_log_content:
                 print(f"[voice-bot] (debug) 話者: {name} (id={uid})", flush=True)
+            if (getattr(self.cfg, "stt_location", "worker") == "ha"
+                    and self.engine is not None
+                    and not self._transcript_rejected):
+                await self.post_transcript_utterance(
+                    name, pcm, seconds, ended_at, user_id=uid)
+                return
+            print(f"[voice-bot] {seconds:.1f}秒の発話 → voice_bridgeへ送信", flush=True)
             await self.post_audio(name, pcm, seconds, user_id=uid)
             return
         # 文字起こしが固まっても常駐を止めないよう期限を課す
@@ -1197,6 +1228,71 @@ class VoiceBot:
     def _note_utterance_posted(self, utterance_id) -> None:
         if utterance_id is not None:
             self._session_utterance_ids.add(str(utterance_id))
+
+    async def post_transcript_utterance(
+            self, name: str, pcm: bytes, seconds: float,
+            ended_at: float, user_id=None) -> None:
+        """hybrid+stt_location=ha: 宅内文字起こししてtextだけ送る。
+
+        文字起こし失敗・統合のtext拒否 (旧統合) では発話を失わない
+        よう音声送信へフォールバックする。拒否されたら以後は最初
+        から音声送信にする (毎回400を踏まない)。
+        """
+        try:
+            text = await asyncio.wait_for(
+                asyncio.to_thread(self.engine.transcribe, pcm),
+                timeout=getattr(stt, "transcribe_timeout_for",
+                                lambda _n: 180)(len(pcm)) + 30)
+        except Exception as e:  # noqa: BLE001
+            print(
+                f"[voice-bot] 宅内文字起こしに失敗しました ({e!r})。"
+                "音声送信へフォールバックします",
+                flush=True)
+            await self.post_audio(name, pcm, seconds, user_id=user_id)
+            return
+        stt_sec = time.monotonic() - ended_at
+        text = (text or "").strip()
+        print(
+            f"[voice-bot] {seconds:.1f}秒の発話を宅内文字起こし "
+            f"({self.engine.name} {stt_sec:.1f}秒、{len(text)}文字)",
+            flush=True)
+        if self.cfg.debug_log_content:
+            print(f"[voice-bot] (debug) 文字起こし: 「{text}」", flush=True)
+        if not text:
+            return
+        client_id = uuid.uuid4().hex
+        try:
+            utterance_id = await self._with_retry(
+                "transcript送信",
+                lambda: self.bridge.post_transcript(
+                    name, seconds, text, client_id=client_id,
+                    user_id=user_id, stt_engine=self.engine.name),
+                retryable=lambda e: not is_http_status(e, 400),
+            )
+        except Exception as e:  # noqa: BLE001
+            if is_http_status(e, 400):
+                self._transcript_rejected = True
+                print(
+                    "[voice-bot] transcript発話がHTTP 400で拒否され"
+                    "ました。統合 voice_bridge が旧版 (0.1.3未満) の"
+                    "可能性があります。統合を0.1.3以上へ更新して"
+                    "ください (更新後はアドオン再起動でtranscript"
+                    "送信に戻ります)。今回は音声で再送し、以後も"
+                    "音声で送信します",
+                    flush=True)
+            else:
+                print(
+                    f"[voice-bot] transcript送信エラー: {e}。"
+                    "音声送信へフォールバックします",
+                    flush=True)
+            await self.post_audio(name, pcm, seconds, user_id=user_id)
+            return
+        self._note_utterance_posted(utterance_id)
+        print(
+            f"[voice-bot] transcriptを送信しました "
+            f"(id={utterance_id}, {self.engine.name}、"
+            f"文字起こし{stt_sec:.1f}秒)",
+            flush=True)
 
     async def post_audio(self, name: str, pcm: bytes, seconds: float,
                          user_id=None) -> None:
@@ -1847,9 +1943,17 @@ class VoiceBot:
         from discord.ext import voice_recv
 
         self.loop = asyncio.get_running_loop()
-        if self.cfg.mode == "hybrid":
+        ha_stt = (self.cfg.mode == "hybrid"
+                  and getattr(self.cfg, "stt_location", "worker") == "ha")
+        if self.cfg.mode == "hybrid" and not ha_stt:
             print("[voice-bot] hybridモード: 宅内STTは使いません (VM側で文字起こし)", flush=True)
         else:
+          if ha_stt:
+            print(
+                "[voice-bot] hybridモード: 宅内で文字起こしします "
+                f"(stt_engine={self.cfg.stt_engine}、transcript送信。"
+                "ワーカー stt_location=ha 推奨)",
+                flush=True)
           try:
             self.engine = await asyncio.to_thread(
                 stt.load_engine,
@@ -1857,10 +1961,22 @@ class VoiceBot:
                 self.cfg.whisper_model,
                 self.cfg.model_dir,
                 self.cfg.sensevoice_dir,
+                self.cfg.haas_dir,
+                self.cfg.haas_quant,
+                self.cfg.haas_mode,
             )
-          except Exception as e:  # noqa: BLE001 - 原因を出して止める (自動切替なし)
-            print(f"[voice-bot] 文字起こしエンジンの準備に失敗しました: {e}", flush=True)
-            return 1
+          except Exception as e:  # noqa: BLE001
+            if ha_stt:
+                # 宅内STTが使えなくても会話は止めない: 音声送信へ倒す
+                print(
+                    f"[voice-bot] 宅内文字起こしエンジンの準備に"
+                    f"失敗しました: {e}。音声送信 (ワーカー側"
+                    "文字起こし) へフォールバックします",
+                    flush=True)
+                self.engine = None
+            else:
+                print(f"[voice-bot] 文字起こしエンジンの準備に失敗しました: {e}", flush=True)
+                return 1
         if self.cfg.mode == "hybrid" and self.cfg.tts_engine != "chibi":
             print("[voice-bot] hybridモード: 宅内TTSは使いません (VM側で合成)。""ワーカーの reply_delivery は既定で text のため、このままではtext返答を再生できません。""tts_engine=chibi にするか、ワーカーを reply_delivery=audio にしてください", flush=True)
         else:

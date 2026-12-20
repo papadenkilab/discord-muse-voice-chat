@@ -6,7 +6,10 @@ nothing is posted to a Discord text channel):
 
   POST /api/voice_bridge/utterance       multipart file=wav/opus, name, seconds,
                                          user_id? (Discord user id;
-                                         utterance items carry it back)
+                                         utterance items carry it back);
+                                         or delivery=text + text field
+                                         (transcribed on the HA side,
+                                         no audio file)
   GET  /api/voice_bridge/utterances?after=<id>&wait=<seconds>
                                          (wait: long poll, max 30s;
                                          replies/events accept it too)
@@ -263,20 +266,38 @@ class UtteranceUploadView(_BaseView):
 
     async def post(self, request: web.Request) -> web.Response:
         try:
-            data, fields, filename = await _read_multipart(request)
+            # delivery=text は file なし (HA側で文字起こし済み)。
+            # それ以外は従来どおり音声ファイル必須
+            data, fields, filename = await _read_multipart(
+                request, allow_missing_file=True)
             key = _request_idempotency_key(
                 request, fields.get("idempotency_key"))
-            item = await request.app["hass"].async_add_executor_job(
-                lambda: self.store.add_utterance(
-                    data,
-                    fields.get("name", ""),
-                    sanitize_seconds(fields.get("seconds")),
-                    fields.get("client_id") or None,
-                    user_id=fields.get("user_id") or None,
-                    idempotency_key=key,
-                    filename=filename,
+            if fields.get("delivery") == "text" and not data:
+                item = await request.app["hass"].async_add_executor_job(
+                    lambda: self.store.add_utterance_text(
+                        fields.get("text", ""),
+                        fields.get("name", ""),
+                        sanitize_seconds(fields.get("seconds")),
+                        fields.get("client_id") or None,
+                        user_id=fields.get("user_id") or None,
+                        idempotency_key=key,
+                        stt_engine=fields.get("stt_engine") or None,
+                    )
                 )
-            )
+            elif not data:
+                raise StorageError("missing file field")
+            else:
+                item = await request.app["hass"].async_add_executor_job(
+                    lambda: self.store.add_utterance(
+                        data,
+                        fields.get("name", ""),
+                        sanitize_seconds(fields.get("seconds")),
+                        fields.get("client_id") or None,
+                        user_id=fields.get("user_id") or None,
+                        idempotency_key=key,
+                        filename=filename,
+                    )
+                )
         except StorageError as err:
             return _storage_error_response(err)
         except OSError as err:
@@ -288,6 +309,7 @@ class UtteranceUploadView(_BaseView):
                 "user_id": item.get("user_id"),
                 "filename": item.get("filename"),
                 "content_type": item.get("content_type"),
+                "delivery": item.get("delivery", "audio"),
             }
         )
 

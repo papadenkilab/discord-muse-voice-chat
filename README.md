@@ -40,8 +40,8 @@ Discordのボイスチャンネルで、AIアシスタントと音声で会話�
 
 | ディレクトリ | 内容 | バージョン |
 |---|---|---|
-| `addon/` | Home Assistantアドオン（耳と口）。`discord_voice_spike/` をHAのローカルアドオンとして配置 | v0.1.5（chibi宅内合成） |
-| `custom_components/` | Home Assistant統合 `voice_bridge`（発話・返答・イベントの受け渡しAPI、HACS対応） | v0.1.2（opus発話・text返答対応） |
+| `addon/` | Home Assistantアドオン（耳と口）。`discord_voice_spike/` をHAのローカルアドオンとして配置 | v0.1.7（chibi宅内合成・宅内文字起こし） |
+| `custom_components/` | Home Assistant統合 `voice_bridge`（発話・返答・イベントの受け渡しAPI、HACS対応） | v0.1.3（opus発話・text返答・transcript発話対応） |
 | `vm-worker/` | 頭脳側ワーカー（文字起こし・返答キュー・音声合成） | v0.1 |
 | `relay/` | Home Assistantなしで動く中継アプリ（Windows / Linux / Termux） | Python版 v0.1 |
 | `relay/android-app/` | Android単体で動く中継アプリ（リリースにAPKあり） | v0.1.3（text返答の端末内chibi合成、Pixel 8aで実機確認済み） |
@@ -185,6 +185,7 @@ VMが入れ替わるとsystemdのユニットファイルごと消えること�
 - **次文の並行合成は逆効果でした**: 再生中に次文を並行合成する試作はCPU競合で63文字の合成が約4秒→14.2秒に悪化したため戻しました。合成は直列が前提です
 - **HA宅内chibi合成（アドオン0.1.4／統合0.1.2）**: アドオン `tts_engine: chibi` ＋ワーカー `reply_delivery: "text"` で、ワーカーは返答文だけを投稿し、HA側でchibi-tts合成して再生します。ワーカー合成0.3〜3.2秒・opus変換0.2〜1.9秒・音声投稿0.2〜1.7秒を省けます。HAホスト（Pentium J4205、chibi-runtime 0.2.0）実測は11文字0.25秒（RTF 0.124）／24文字0.59秒／54文字2.08秒／95文字2.87秒で、VMより約2〜3倍速い結果でした。text返答が受け付けられない旧統合・旧中継では、ワーカーが音声配送へ自動フォールバックします。更新順序は統合→アドオン→ワーカー設定変更です。Android中継アプリ v0.1.3 も text返答を受け付け、端末内 chibi-tts（chibi-runtime 0.2.0同梱）で合成でき、Pixel 8aで実機確認済みです。ワーカーの `reply_delivery` は既定が `text` になりました（耳側の条件: HAは統合0.1.2以上＋アドオン `tts_engine: chibi`、Androidはv0.1.3以上、Python中継はtext未対応のため音声配送へ自動フォールバック。旧統合・旧中継も同様にフォールバックし、そのセッション中は音声配送を続けます。HAで `tts_engine` が chibi 以外の場合はtext返答を再生できないため、起動ログで警告します。従来どおりワーカー合成に戻す場合は `reply_delivery: "audio"`）
 - **1文目の先行送信**: 返答担当が1文目を `.part` に先に書くと、ワーカーがその文だけ合成・投稿して聞こえ始めが早くなります（仕様は `vm-worker/README.md`「Muse返答キュー仕様」）。長い返答ほど効果があります
+- **HA宅内文字起こし（アドオン0.1.7／統合0.1.3）**: アドオン `stt_location: ha` ＋ワーカー `stt_location: "ha"` で、発話を宅内で文字起こししてtranscriptだけを送り、ワーカーのダウンロード・STT（実測1.9〜4.2秒）を省けます。エンジンは `stt_engine` で sensevoice / whisper / haas。Haas-ja-v1.5はフィラー除去 `intended`（既定）対応のspeech.cpp GGUF方式（sherpa-onnx変換はverbatim固定のため不採用）。モデル379〜684MB（`haas_quant`、既定q8_0、J4205級ではq4_kから測定推奨）、amd64のみ。旧統合では音声送信へ自動フォールバックします。既定は従来どおり `worker` です
 - **VAD無音確定の短縮**: アドオン／Python中継の設定 `vad_silence_seconds` で `0.2` を指定すると、既定0.3秒より発話終了検知が0.1秒早くなります。文中の短い間で切れやすくなるトレードオフがあるため既定は0.3秒のままです
 
 ## ライセンス

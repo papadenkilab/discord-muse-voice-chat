@@ -17,6 +17,8 @@ idempotency_key と client_id の両方を見る。旧統合では
 
 API:
 - POST /voice_bridge/utterance  multipart file=wav/opus,name,user_id,seconds
+       または delivery=text,text,name,user_id,seconds,stt_engine
+       (HA側で文字起こし済み。統合0.1.3以上)
        -> {"id": ...}。user_id はVMワーカーの発話者許可リスト
        (ID方式) 判定用。表示名だけでは同名・改名で判定が崩れるため
        両方送る (ログには出さない)
@@ -198,6 +200,34 @@ class VoiceBridgeClient:
         if user_id is not None and str(user_id).strip():
             form.add_field("user_id", str(user_id).strip()[:100])
         form.add_field("seconds", f"{seconds:.3f}")
+        key = client_id or uuid.uuid4().hex
+        form.add_field("client_id", key)
+        form.add_field("idempotency_key", key)
+        data = await self._request_json(
+            "POST", "/voice_bridge/utterance", data=form,
+            headers={"Idempotency-Key": key},
+        )
+        if isinstance(data, dict):
+            return data.get("id")
+        return None
+
+    async def post_transcript(
+        self, name: str, seconds: float, text: str,
+        client_id: str | None = None, user_id=None,
+        stt_engine: str = "",
+    ):
+        """文字起こし済み発話 (text) を送信し、IDを返す。"""
+        import aiohttp
+
+        form = aiohttp.FormData()
+        form.add_field("delivery", "text")
+        form.add_field("text", text)
+        form.add_field("name", name)
+        if user_id is not None and str(user_id).strip():
+            form.add_field("user_id", str(user_id).strip()[:100])
+        form.add_field("seconds", f"{seconds:.3f}")
+        if stt_engine:
+            form.add_field("stt_engine", stt_engine[:100])
         key = client_id or uuid.uuid4().hex
         form.add_field("client_id", key)
         form.add_field("idempotency_key", key)
