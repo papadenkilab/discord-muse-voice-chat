@@ -551,11 +551,11 @@ class Config:
         # ワーカー合成・opus変換・音声投稿を省ける。受け側が未対応
         # (旧統合等) で失敗したら音声投稿へ自動フォールバックする
         self.reply_delivery = pick(
-            "REPLY_DELIVERY", "reply_delivery", "audio").lower()
+            "REPLY_DELIVERY", "reply_delivery", "text").lower()
         if self.reply_delivery not in ("audio", "text"):
             log(f"reply_delivery={self.reply_delivery!r} は不正なため "
-                "audio として扱います")
-            self.reply_delivery = "audio"
+                "text として扱います")
+            self.reply_delivery = "text"
         self.volume_normalize_enabled = pick_bool(
             "VOLUME_NORMALIZE_ENABLED", "volume_normalize_enabled", True)
         self.volume_target_rms_dbfs = _clamped_float(
@@ -3233,7 +3233,7 @@ class HybridWorker:
             self._release_engines()
 
     def _use_text_delivery(self) -> bool:
-        return (getattr(self.cfg, "reply_delivery", "audio") == "text"
+        return (getattr(self.cfg, "reply_delivery", "text") == "text"
                 and not self._text_delivery_failed)
 
     def _post_sentence_text(self, sentence: str, in_reply_to,
@@ -4203,13 +4203,13 @@ def self_test() -> int:
         # 相槌は既定有効、待ち1.0秒で先行再生
         assert Config().filler_enabled is True
         assert Config().filler_delay == 1.0
-        # 返答形式の既定はauto、配送の既定はaudio
+        # 返答形式の既定はauto、配送の既定はtext
         assert Config().reply_format == "auto"
-        assert Config().reply_delivery == "audio"
-        globals()["load_config_file"] = lambda: {"reply_delivery": "text"}
         assert Config().reply_delivery == "text"
-        globals()["load_config_file"] = lambda: {"reply_delivery": "bogus"}
+        globals()["load_config_file"] = lambda: {"reply_delivery": "audio"}
         assert Config().reply_delivery == "audio"
+        globals()["load_config_file"] = lambda: {"reply_delivery": "bogus"}
+        assert Config().reply_delivery == "text"
         globals()["load_config_file"] = lambda: {}
         # エンジン保持の既定は1800秒、configで変更・0で即解放
         assert Config().engine_hold_seconds == 1800.0
@@ -4977,6 +4977,7 @@ def self_test() -> int:
         cfg.idle_poll_interval = 5.0
         cfg.filler_enabled = True
         cfg.filler_delay = filler_delay
+        cfg.reply_delivery = "audio"  # 音声配送経路のテスト
         worker = HybridWorker(cfg, client=FakeClient(), muse_queue=queue,
                               state_path=Path(td) / "voice_state.json")
         worker.tts_engine = FakeTts()
@@ -5809,6 +5810,7 @@ def self_test() -> int:
         for key, value in vars(cfg_s).items():
             setattr(cfg_p, key, value)
         cfg_p.tts_engine = "irodori"
+        cfg_p.reply_delivery = "audio"  # TTSロード失敗のテスト
         stt_closes = {"n": 0}
         class ClosableStt(FakeStt):
             def close(self):

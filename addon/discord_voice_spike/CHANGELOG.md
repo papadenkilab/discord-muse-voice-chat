@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5
+
+- ワーカーの `reply_delivery` 既定が `text` になったことに合わせ、hybridで `tts_engine` が chibi 以外の場合に起動ログで警告（text返答を再生できないため、`tts_engine: chibi` にするかワーカーを `reply_delivery: "audio"` にしてください）
+
 ## 0.1.4
 
 - `tts_engine: chibi` を追加: chibi-tts（chibi-runtime 0.2.0、Node 22、公式モデル同梱・SHA256検証）を宅内で合成。hybrid時はワーカーのtext返答（`reply_delivery: "text"`）を文単位で直列合成して再生し、ワーカー合成・opus変換・音声投稿を省ける。声は `chibi_voice`（mio/yamato）。**text返答には統合 `voice_bridge` 0.1.2以上が必要です。更新順序は統合→アドオン→ワーカー設定変更**。音声返答が届いた場合は従来どおり再生します（混在可）。イメージ再ビルド（アドオン更新）が必要です

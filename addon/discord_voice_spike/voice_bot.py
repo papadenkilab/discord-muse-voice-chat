@@ -1608,7 +1608,7 @@ class VoiceBot:
             print(f"[voice-bot] 文字起こしエンジンの準備に失敗しました: {e}", flush=True)
             return 1
         if self.cfg.mode == "hybrid" and self.cfg.tts_engine != "chibi":
-            print("[voice-bot] hybridモード: 宅内TTSは使いません (VM側で合成)", flush=True)
+            print("[voice-bot] hybridモード: 宅内TTSは使いません (VM側で合成)。""ワーカーの reply_delivery は既定で text のため、このままではtext返答を再生できません。""tts_engine=chibi にするか、ワーカーを reply_delivery=audio にしてください", flush=True)
         else:
             # hybrid+chibi: ワーカーのtext返答を宅内で合成する
             # (ワーカー側 reply_delivery=text が必要。音声返答が
