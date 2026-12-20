@@ -1,5 +1,5 @@
 name: Discord Voice Spike
-version: "0.1.13-duplex-tryout"
+version: "0.1.14-ws-reflex-tryout"
 slug: discord_voice_spike
 url: https://github.com/papadenkilab/discord-muse-voice-chat
 description: Discordボイス常駐（聞く→文字起こし→返答読み上げ、宅内STT/TTS）と参加・再生・録音スパイク
@@ -41,6 +41,9 @@ options:
   echo_grace_seconds: 0.3
   filler_enabled: false
   filler_delay_seconds: 2.5
+  ws_enabled: false
+  ws_url: ""
+  ws_token: ""
   vad_engine: silero
   utterance_format: auto
   vad_silence_seconds: 0
@@ -75,6 +78,9 @@ schema:
   echo_grace_seconds: float(0,2)
   filler_enabled: bool
   filler_delay_seconds: float(0,10)
+  ws_enabled: bool
+  ws_url: str?
+  ws_token: password
   vad_engine: list(silero|energy)
   utterance_format: list(auto|opus|wav)
   vad_silence_seconds: float(0,1)

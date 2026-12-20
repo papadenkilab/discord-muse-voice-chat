@@ -84,6 +84,10 @@ def options_to_env(options: dict) -> dict[str, str]:
         "ECHO_GRACE_SECONDS": str(options.get("echo_grace_seconds", 0.3)),
         "FILLER_ENABLED": "1" if options.get("filler_enabled") else "0",
         "FILLER_DELAY_SECONDS": str(options.get("filler_delay_seconds", 2.5)),
+        # WS直結 (試作、既定OFF)。トークンはログに出さない
+        "WS_ENABLED": "1" if options.get("ws_enabled") else "0",
+        "WS_URL": str(options.get("ws_url") or "").strip(),
+        "WS_TOKEN": str(options.get("ws_token") or "").strip(),
         "VAD_ENGINE": str(options.get("vad_engine") or "silero").strip(),
         "UTTERANCE_FORMAT": str(
             options.get("utterance_format") or "auto").strip().lower(),

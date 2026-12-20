@@ -132,6 +132,19 @@ class UtteranceSegmenter:
     def in_speech(self) -> bool:
         return self._started_at is not None
 
+    @property
+    def buffer_seconds(self) -> float:
+        """現在の発話バッファ長 (秒。プリロール・無音部を含む)。"""
+        return len(self._buf) / BYTES_PER_SECOND
+
+    @property
+    def last_voiced_at(self) -> float | None:
+        return self._last_voiced_at
+
+    def snapshot(self) -> bytes:
+        """発話バッファのコピー (partial文字起こし用。状態は変えない)。"""
+        return bytes(self._buf)
+
     def reset(self) -> None:
         self._preroll.clear()
         self._preroll_bytes = 0
