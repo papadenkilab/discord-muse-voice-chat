@@ -43,6 +43,14 @@ VMからはDiscord VCへUDP音声送信できないため、耳と口は宅内HA
   (環境変数 RELAY_BRIDGE_TOKEN 推奨) で直接接続する。
   HA定型即答 (センサー読み取り) は relay では無効になる。
 
+任意でWebSocket経路 (ws_bridge.py、既定無効) も併用できる:
+ws_enabled=true + ws_token 設定時に ws_host:ws_port (既定
+127.0.0.1:8766) で待ち受け、joined/left/heard・文字起こし
+partial/final・発話音声チャンクをpush受信し、返答文・相槌を
+reply_sentence / filler フレームでpush送信する (失敗時は従来の
+HTTP投稿へフォールバック)。平文ws://のため私的経路 (loopback /
+LAN / Tailscale) 前提の試作。
+
 トークンはログに出さない。リダイレクトは追わない。
 Discord Botトークンは不要。Python 3.10〜3.12 前提 (audioop使用。
 3.13以降では audioop が削除されているため動かない)。
@@ -67,10 +75,12 @@ import io
 import json
 import math
 import os
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -80,6 +90,7 @@ from types import SimpleNamespace
 
 import stt
 import tts
+import ws_bridge
 
 # Muse固有の dynamic_credentials は任意依存。無くても HAトークン方式と
 # relayモードで単体動作する。ある場合だけ surrogate 認証に使える。
@@ -227,7 +238,7 @@ def load_config_file() -> dict:
     if not isinstance(data, dict):
         return {}
     if any(str(data.get(key) or "").strip()
-           for key in ("ha_token", "relay_token")):
+           for key in ("ha_token", "relay_token", "ws_token")):
         try:
             if path.stat().st_mode & 0o077:
                 log("警告: config.json にトークンが含まれていますが、"
@@ -417,6 +428,20 @@ class Config:
             or _read_token_file(
                 pick("RELAY_TOKEN_FILE", "relay_token_file"),
                 "relay_token_file"))
+        # WebSocket経路 (ws_bridge.py、試作)。既定無効。有効化時は
+        # ws_token (env WS_TOKEN 推奨、または ws_token / ws_token_file)
+        # が必須で、無い場合はWSサーバーを起動しない (HTTP経路は継続)。
+        # 平文ws://のため既定はloopbackのみ
+        self.ws_enabled = pick_bool("WS_ENABLED", "ws_enabled", False)
+        self.ws_host = pick("WS_HOST", "ws_host", "127.0.0.1")[:255]
+        self.ws_port = _clamped_int(
+            pick("WS_PORT", "ws_port", "8766"),
+            8766, 1, 65535, "ws_port")
+        self.ws_token = (
+            os.environ.get("WS_TOKEN", "").strip()
+            or str(f.get("ws_token") or "").strip()
+            or _read_token_file(
+                pick("WS_TOKEN_FILE", "ws_token_file"), "ws_token_file"))
         # 発話者許可リスト。空なら全員許可 (従来動作)。設定時は表示名か
         # ユーザーIDが一致する発話だけ処理する。他Botの発話は既定で除外。
         # ID方式 (allowed_user_ids) が推奨: 表示名は同名・改名で判定が
@@ -2739,6 +2764,23 @@ class HybridWorker:
         # updated_at だけが進んでも、退出からの経過はここで測れる
         self._state_active: bool | None = None
         self._active_changed_at: str | None = None
+        # WebSocket経路 (ws_bridge.py、試作)。受信フレームはWSスレッド
+        # からキューへ入れるだけにし、処理は poll_once (メインループ)
+        # で行う。返答文の合成IDはHTTP側のID空間と衝突しないよう
+        # 1_000_000_000 から採番する
+        self._ws_server = None
+        self._ws_inbound: queue.Queue = queue.Queue(maxsize=1000)
+        # 処理済みフレームID (冪等性)。順序付きで上限を付け、古い
+        # ものから捨てる。重複は再処理せずackだけ返す (ackは
+        # ws_bridge 側が受信時に送る)
+        self._ws_seen_ids: dict[str, None] = {}
+        self._ws_seen_lock = threading.Lock()
+        # transcript_partial の蓄積 {utterance_client_id: {...}}。
+        # 返答はせず、final受信時に件数だけログする
+        self._ws_partials: dict[str, dict] = {}
+        # 発話音声チャンク {utterance_client_id: {seq: bytes, ...}}
+        self._ws_audio_chunks: dict[str, dict] = {}
+        self._ws_reply_counter = 1_000_000_000
 
     # -- 常駐コスト削減: 状態ファイルとエンジンの遅延ロード/解放 --
     def write_state(self) -> None:
@@ -2779,7 +2821,229 @@ class HybridWorker:
     def current_poll_interval(self) -> float:
         if self.active:
             return self.cfg.poll_interval
-        return getattr(self.cfg, "idle_poll_interval", 5.0)
+        interval = getattr(self.cfg, "idle_poll_interval", 5.0)
+        if self._ws_server is not None:
+            # WS受信キューを早く捌くためアイドル時も短く回す
+            # (joined via WS で即アクティブ化できるように)
+            interval = min(interval, 0.5)
+        return interval
+
+    # -- WebSocket経路 (ws_bridge.py、試作) --
+    def _start_ws_server(self) -> bool:
+        """ws_enabled 時にWSサーバーを起動する。失敗してもHTTP経路は続ける。"""
+        if not getattr(self.cfg, "ws_enabled", False):
+            return False
+        if self._ws_server is not None:
+            return True
+        token = str(getattr(self.cfg, "ws_token", "") or "")
+        if not token:
+            log("エラー: ws_enabled=true ですが ws_token が未設定のため"
+                "WSサーバーを起動しません (env WS_TOKEN か config の"
+                " ws_token / ws_token_file を設定してください)")
+            return False
+        host = str(getattr(self.cfg, "ws_host", "127.0.0.1") or "127.0.0.1")
+        raw_port = getattr(self.cfg, "ws_port", 8766)
+        port = int(raw_port) if raw_port is not None else 8766
+        try:
+            server = ws_bridge.WsBridgeServer(
+                host, port, token, on_frame=self._on_ws_frame, log=log)
+            server.start()
+        except (OSError, ValueError) as e:
+            log(f"エラー: WSサーバーを起動できません ({host}:{port}): {e!r}")
+            return False
+        self._ws_server = server
+        return True
+
+    def _stop_ws_server(self) -> None:
+        server, self._ws_server = self._ws_server, None
+        if server is not None:
+            try:
+                server.stop()
+            except Exception as e:  # noqa: BLE001 - 終了処理で止めない
+                log(f"WSサーバー停止エラー: {e!r}")
+
+    def _on_ws_frame(self, frame: dict) -> None:
+        """WSスレッドからの受信コールバック。キューへ入れるだけ。
+
+        フレームIDで冪等化する: 重複は再処理せず捨てる (ackは
+        ws_bridge 側が受信時に返すため、クライアントは再送を止められる)。
+        utterance_audio_chunk は id を持たないため、seq単位の重複は
+        組み立て時に上書きで吸収する。
+        """
+        frame_id = frame.get("id")
+        with self._ws_seen_lock:
+            if frame_id is not None:
+                key = str(frame_id)
+                if key in self._ws_seen_ids:
+                    log(f"ws: 重複フレーム id={key} を再処理せず捨てます")
+                    return
+            try:
+                self._ws_inbound.put_nowait(frame)
+            except queue.Full:
+                log("ws: 受信キューが満杯のためフレームを捨てます "
+                    f"(type={frame.get('type')})")
+                return
+            if frame_id is not None:
+                self._ws_seen_ids[key] = None
+                while len(self._ws_seen_ids) > 2000:
+                    self._ws_seen_ids.pop(next(iter(self._ws_seen_ids)))
+
+    def _drain_ws_inbound(self, limit: int = 500) -> int:
+        """WS受信キューを処理する (poll_once から。アイドル時も呼ぶ)。"""
+        processed = 0
+        while processed < limit:
+            try:
+                frame = self._ws_inbound.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            try:
+                self._handle_ws_frame(frame)
+            except Exception as e:  # noqa: BLE001 - 1件の失敗で止めない
+                log(f"ws: フレーム処理エラー "
+                    f"(type={frame.get('type')}): {e!r}")
+        return processed
+
+    def _ws_partial_count(self, utterance_client_id) -> int:
+        entry = self._ws_partials.pop(str(utterance_client_id or ""), None)
+        return int(entry.get("count", 0)) if entry else 0
+
+    def _handle_ws_frame(self, frame: dict) -> None:
+        """WSフレームを既存の event / utterance アイテムへ変換して処理する。
+
+        アイテムIDは HTTP側のID空間と衝突しないよう "ws-<client uuid>"
+        とする。返答の in_reply_to では送信時に接頭辞を外して
+        クライアントのIDへ戻す。
+        """
+        frame_type = str(frame.get("type") or "")
+        client_id = str(frame.get("id") or "")
+        item_id = f"ws-{client_id}"
+        if frame_type in ("joined", "left", "heard"):
+            payload = dict(frame.get("payload") or {})
+            for key in ("names", "user_ids"):
+                if frame.get(key) is not None and key not in payload:
+                    payload[key] = frame[key]
+            if frame_type == "heard":
+                # 履歴の utterance_id は "ws-..." 形式で記録されるため、
+                # 聞かれた分の参照先も同じ形式へ揃える
+                heard_ref = payload.get("in_reply_to",
+                                        frame.get("in_reply_to"))
+                if heard_ref is not None:
+                    ref = str(heard_ref)
+                    payload["in_reply_to"] = (
+                        ref if ref.startswith("ws-") else f"ws-{ref}")
+                if frame.get("heard_text") is not None \
+                        and "heard_text" not in payload:
+                    payload["heard_text"] = frame["heard_text"]
+            names = payload.get("names") or []
+            item = {
+                "id": item_id,
+                "type": frame_type,
+                "payload": payload,
+                "name": str(names[0]) if names else "",
+                "names": names,
+                "user_ids": payload.get("user_ids") or [],
+                "session_id": frame.get("session_id"),
+                "generation": frame.get("generation"),
+            }
+            log(f"ws: {frame_type} 受信 id={item_id}")
+            self._handle_item("event", item)
+            return
+        if frame_type == "transcript_partial":
+            # 途中経過は返答せず蓄積のみ。本文はログに出さず文字数だけ
+            utterance_id = str(frame.get("utterance_client_id") or "")
+            entry = self._ws_partials.get(utterance_id)
+            if entry is None:
+                if len(self._ws_partials) >= 100:
+                    self._ws_partials.pop(next(iter(self._ws_partials)))
+                entry = {"count": 0, "text": "", "seconds": 0.0}
+                self._ws_partials[utterance_id] = entry
+            entry["count"] += 1
+            entry["text"] = str(frame.get("text") or "")
+            entry["seconds"] = frame.get("seconds") or 0.0
+            log(f"ws: transcript_partial {len(entry['text'])}文字 "
+                f"({entry['count']}件目、返答しません)")
+            return
+        if frame_type == "transcript_final":
+            partial_count = self._ws_partial_count(
+                frame.get("utterance_client_id"))
+            log(f"ws: transcript_final 受信 id={item_id} "
+                f"(partial {partial_count}件の後)")
+            item = {
+                "id": item_id,
+                "delivery": "text",
+                "text": str(frame.get("text") or ""),
+                "name": str(frame.get("name") or ""),
+                "user_id": frame.get("user_id"),
+                "seconds": frame.get("seconds") or 0.0,
+                "stt_engine": str(frame.get("stt_engine") or "ws"),
+                "utterance_client_id": frame.get("utterance_client_id"),
+                "session_id": frame.get("session_id"),
+                "generation": frame.get("generation"),
+            }
+            self._handle_item("utterance", item)
+            return
+        if frame_type == "utterance_audio_chunk":
+            utterance_id = str(frame.get("utterance_client_id") or "")
+            try:
+                data = base64.b64decode(
+                    str(frame.get("data_b64") or ""), validate=True)
+            except (ValueError, TypeError):
+                log("ws: utterance_audio_chunk の data_b64 を"
+                    "デコードできないため捨てます")
+                return
+            entry = self._ws_audio_chunks.get(utterance_id)
+            if entry is None:
+                if len(self._ws_audio_chunks) >= 20:
+                    self._ws_audio_chunks.pop(
+                        next(iter(self._ws_audio_chunks)))
+                entry = {"chunks": {}, "total": 0,
+                         "format": str(frame.get("format") or "")}
+                self._ws_audio_chunks[utterance_id] = entry
+            seq = int(frame.get("seq") or 0)
+            previous = entry["chunks"].get(seq)
+            total = entry["total"] - (len(previous) if previous else 0) \
+                + len(data)
+            if total > 16 * 1024 * 1024:
+                log("ws: 発話音声が上限16MBを超えるためチャンクを捨てます")
+                return
+            entry["chunks"][seq] = data
+            entry["total"] = total
+            if frame.get("format"):
+                entry["format"] = str(frame["format"])
+            return
+        if frame_type == "utterance_audio_final":
+            utterance_id = str(frame.get("utterance_client_id") or "")
+            entry = self._ws_audio_chunks.pop(utterance_id, None)
+            chunks = entry["chunks"] if entry else {}
+            expected = frame.get("chunks")
+            if isinstance(expected, int) and expected > 0:
+                missing = [seq for seq in range(expected)
+                           if seq not in chunks]
+                if missing:
+                    log(f"ws: 発話音声チャンク欠落 {len(missing)}件"
+                        f" (期待{expected}件)。届いた分で処理します")
+            audio = b"".join(chunks[seq] for seq in sorted(chunks))
+            partial_count = self._ws_partial_count(utterance_id)
+            log(f"ws: utterance_audio_final 受信 id={item_id} "
+                f"({len(chunks)}チャンク、{len(audio) / 1024:.1f}KB、"
+                f"partial {partial_count}件の後)")
+            item = {
+                "id": item_id,
+                "name": str(frame.get("name") or ""),
+                "user_id": frame.get("user_id"),
+                "seconds": frame.get("seconds") or 0.0,
+                "format": str(frame.get("format")
+                              or (entry or {}).get("format") or ""),
+                "utterance_client_id": frame.get("utterance_client_id"),
+                "session_id": frame.get("session_id"),
+                "generation": frame.get("generation"),
+                # handle_utterance がダウンロードの代わりに使う
+                "_ws_audio": audio,
+            }
+            self._handle_item("utterance", item)
+            return
+        log(f"ws: 未対応フレーム type={frame_type} を捨てます")
 
     def _ha_stt(self) -> bool:
         return getattr(self.cfg, "stt_location", "worker") == "ha"
@@ -3336,7 +3600,45 @@ class HybridWorker:
 
     def _post_sentence_text(self, sentence: str, in_reply_to,
                             key_purpose: str, key_index: int) -> bool:
-        """文をtext配送で投稿する。失敗時はFalse (呼び出し側で音声へ)。"""
+        """文をtext配送で投稿する。失敗時はFalse (呼び出し側で音声へ)。
+
+        WSクライアント接続中はまず reply_sentence / filler フレームで
+        pushし、失敗したら従来のHTTP投稿へフォールバックする。
+        """
+        server = self._ws_server
+        if server is not None and server.connected:
+            started = time.monotonic()
+            self._ws_reply_counter += 1
+            reply_id = self._ws_reply_counter
+            # WS経由の発話ID "ws-<client uuid>" はクライアント側の
+            # IDへ戻して in_reply_to に入れる
+            ref = in_reply_to
+            if isinstance(ref, str) and ref.startswith("ws-"):
+                ref = ref[3:]
+            frame = {
+                "v": 1,
+                "type": "filler" if key_purpose == "filler"
+                        else "reply_sentence",
+                "id": reply_id,
+                "in_reply_to": ref,
+                "text": sentence,
+                "delivery": "text",
+                "sent_at": datetime.datetime.now(
+                    datetime.timezone.utc).isoformat(),
+            }
+            try:
+                sent = server.send(frame)
+            except Exception as e:  # noqa: BLE001 - HTTPへフォールバック
+                log(f"ws: 返答送信エラー: {e!r}")
+                sent = False
+            elapsed = time.monotonic() - started
+            if sent:
+                log(f"投稿 via ws: {frame['type']} id={reply_id} "
+                    f"{len(sentence)}文字 送信{elapsed:.3f}秒")
+                content_log(f"投稿 via ws: 「{sentence}」")
+                return True
+            log(f"ws: 返答送信に失敗したためHTTP投稿へ"
+                f"フォールバックします (送信{elapsed:.3f}秒)")
         post_text = getattr(self.client, "post_reply_text", None)
         if not callable(post_text):
             return False
@@ -3519,7 +3821,15 @@ class HybridWorker:
                 content_log(f"文字起こし補正: 「{text_raw}」→「{text}」")
         else:
             t0 = time.monotonic()
-            audio_data = self.client.download_utterance(item["id"])
+            ws_audio = item.get("_ws_audio")
+            if isinstance(ws_audio, (bytes, bytearray)) and ws_audio:
+                # WS経由で受信済みの発話音声。ダウンロードはしない
+                audio_data = bytes(ws_audio)
+                log(f"発話 id={uid}: ws音声受信 "
+                    f"{len(audio_data) / 1024:.1f}KB "
+                    "(ダウンロードなし)")
+            else:
+                audio_data = self.client.download_utterance(item["id"])
             download_sec = time.monotonic() - t0
             audio_format = detect_utterance_format(audio_data)
             if audio_format == "opus":
@@ -4069,6 +4379,10 @@ class HybridWorker:
         """
         self._heartbeat_state()
         self._expire_held_engines()
+        # WS受信キューを捌く (アイドル時もここで処理するため、
+        # joined via WS でアクティブ化できる)
+        if self._ws_server is not None or not self._ws_inbound.empty():
+            self._drain_ws_inbound()
         # 遅延返答ファイル等の蓄積防止 (10分間隔で古いものだけ掃除)
         last_cleanup = getattr(self, "_last_queue_cleanup", 0.0)
         if time.monotonic() - last_cleanup \
@@ -4088,6 +4402,9 @@ class HybridWorker:
                 last_event, last_utterance, wait=None)
         if self.active:
             wait = self._active_utterance_wait()
+            if self._ws_server is not None:
+                # WS受信 (partial/final等) を長く待たせない
+                wait = min(wait, 1.0)
             retry_wait = self._next_retry_wait()
             if retry_wait is not None:
                 wait = min(wait, float(retry_wait))
@@ -4105,12 +4422,18 @@ class HybridWorker:
                                     math.ceil(remaining)))
         else:
             event_wait = LONG_POLL_WAIT_SECONDS
+        if event_wait is not None and self._ws_server is not None:
+            # WS受信 (joined等) をロングポーリングで待たせない
+            event_wait = min(event_wait, 1)
         if event_wait is not None:
             retry_wait = self._next_retry_wait()
             if retry_wait is not None:
                 event_wait = min(event_wait, retry_wait)
         last_event, last_utterance = self._poll_events(
             last_event, last_utterance, wait=event_wait)
+        # HTTP待ちの間に届いたWSフレームも同じpollで処理する
+        if self._ws_server is not None or not self._ws_inbound.empty():
+            self._drain_ws_inbound()
         self.processed_utterances = self._trim(self.processed_utterances)
         self.processed_events = self._trim(self.processed_events)
         self._expire_held_engines()
@@ -4163,6 +4486,9 @@ class HybridWorker:
                if cfg.reply_provider == "muse" else ""))
         log("アイドル待機: エンジン未ロード、eventsのみ"
             f"ロングポーリング(wait={LONG_POLL_WAIT_SECONDS})で確認します")
+        # WS経路 (任意・既定無効)。HTTP接続待ちの間も受け付け、
+        # 受信フレームはキューに溜めて poll_once で処理する
+        self._start_ws_server()
         # 受け渡し先 (HA統合 / 中継アプリ) が応答するまで静かに待つ
         # (先に起動しておける)。最大2時間待って駄目なら終了する。
         bridge_label = (
@@ -4180,6 +4506,7 @@ class HybridWorker:
                     break
             else:
                 log("voice_bridgeが確認できないため終了します")
+                self._stop_ws_server()
                 return 2
             log("voice_bridge接続を確認しました")
         # 起動時点の最新IDから開始し、古い発話には反応しない。
@@ -4205,18 +4532,21 @@ class HybridWorker:
             except Exception as e:  # noqa: BLE001 - 再試行に回して監視継続
                 log(f"起動時アクティブ化エラー: {e!r}")
                 self._schedule_retry("event", joined, e)
-        while True:
-            started = time.monotonic()
-            try:
-                last_utterance, last_event = self.poll_once(
-                    last_utterance, last_event)
-            except Exception as e:  # noqa: BLE001 - エラー時はログして継続
-                log(f"ポーリングエラー: {e!r}")
-            # ロングポーリングで既に待った分は追加で寝ない (検知の
-            # 空白を作らない)。速く返った場合は間隔分だけ寝て
-            # リクエスト頻度に上限を付ける
-            elapsed = time.monotonic() - started
-            time.sleep(max(0.05, self.current_poll_interval() - elapsed))
+        try:
+            while True:
+                started = time.monotonic()
+                try:
+                    last_utterance, last_event = self.poll_once(
+                        last_utterance, last_event)
+                except Exception as e:  # noqa: BLE001 - エラー時はログして継続
+                    log(f"ポーリングエラー: {e!r}")
+                # ロングポーリングで既に待った分は追加で寝ない (検知の
+                # 空白を作らない)。速く返った場合は間隔分だけ寝て
+                # リクエスト頻度に上限を付ける
+                elapsed = time.monotonic() - started
+                time.sleep(max(0.05, self.current_poll_interval() - elapsed))
+        finally:
+            self._stop_ws_server()
 
 
 def self_test() -> int:
