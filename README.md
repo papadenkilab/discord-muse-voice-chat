@@ -44,11 +44,11 @@ Discordのボイスチャンネルで、AIアシスタントと音声で会話�
 | `custom_components/` | Home Assistant統合 `voice_bridge`（発話・返答・イベントの受け渡しAPI、HACS対応） | v0.1 |
 | `vm-worker/` | 頭脳側ワーカー（文字起こし・返答キュー・音声合成） | v0.1 |
 | `relay/` | Home Assistantなしで動く中継アプリ（Windows / Linux / Termux） | Python版 v0.1 |
-| `relay/android-app/` | Android単体で動く中継アプリ（リリースにAPKあり） | v0.1（実機接続確認済み） |
+| `relay/android-app/` | Android単体で動く中継アプリ（リリースにAPKあり） | v0.1.1（VC参加・挨拶再生は実機確認済み） |
 
 耳と口は、HAアドオンか中継アプリのどちらか一方を使います。両方を同じBotで同時に動かさないでください。
 
-Android版は実機でDiscordへの接続を確認済みです（2026-12-20）。Python版中継アプリは実Discord接続の通し確認が未検証です。詳細と未検証点は各READMEを参照してください。
+Android版は実機でVC参加・挨拶再生を確認済みです（2026-12-20）。それ以外（発話登録・返答再生・入退室検知など）とPython版中継アプリの実Discord接続の通し確認は未検証です。詳細と未検証点は各READMEを参照してください。
 
 ## セットアップ概要
 

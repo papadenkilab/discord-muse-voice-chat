@@ -53,7 +53,7 @@ public class BridgeServerTest {
         // health OK (/api あり・なし両方)
         r = req("GET", "/api/voice_bridge/health", TOKEN, null, null);
         check("health ok", r.status == 200 && r.body.contains("\"status\":\"ok\""));
-        check("health version 0.1", r.body.contains("\"version\":\"0.1\""));
+        check("health version 0.1.1", r.body.contains("\"version\":\"1.6\""));
         check("health marks discord_voice not_started",
                 r.body.contains("\"discord_voice\":\"not_started\""));
         r = req("GET", "/voice_bridge/health", TOKEN, null, null);

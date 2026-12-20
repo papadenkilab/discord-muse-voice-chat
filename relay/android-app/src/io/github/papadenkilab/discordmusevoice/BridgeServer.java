@@ -40,7 +40,7 @@ import java.util.regex.Pattern;
  * chunked の両方を受け付ける。
  */
 public class BridgeServer {
-    public static final String VERSION = "0.1";
+    public static final String VERSION = "0.1.1";
     /** bridge_token の最小長 (ワーカー / Python版 relay と同一)。 */
     public static final int MIN_BRIDGE_TOKEN_LENGTH = 16;
     /** bridge_token の最大長 (Android側の入力上限)。 */

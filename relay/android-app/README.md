@@ -1,4 +1,4 @@
-# Discord Muse Voice Androidアプリ v0.1
+# Discord Muse Voice Androidアプリ v0.1.1
 
 Android端末単体で Discord ボイスチャンネルに参加し、発話・返答・
 入退室イベントを voice_bridge 互換APIで中継する常駐アプリ。
@@ -7,9 +7,11 @@ Android端末単体で Discord ボイスチャンネルに参加し、発話・�
 (Android 10 / API 29 以降必須)。VC参加は arm64・API29+ のみで、
 それ以外はAPIサーバーのみ動く。
 
-**実機接続確認済み**（2026-12-20）: 実機でDiscordへの接続を確認済みです。
+**実機確認済み範囲**（2026-12-20）: VC参加と挨拶再生を確認済みです。それ以外（Keystore移行・DAVE復号・発話登録・返答再生・入退室検知など）は未確認です。
 
-成果物: `dist/discord-muse-voice-v0.1.apk`
+v0.1.1: Voice Gatewayのendpointパス（チャンネルID）を保持するよう修正し、接続時404を解消。ログの保存・共有ボタン追加、画面復帰時にトークン表示を自動で隠すようにしました。
+
+成果物: `dist/discord-muse-voice-v0.1.1.apk`
 (リリース署名、minSdk 26 / targetSdk 34)
 
 ## v0.1（初版）
@@ -272,7 +274,7 @@ Android端末単体で Discord ボイスチャンネルに参加し、発話・�
 
 ## 使い方
 
-1. `dist/discord-muse-voice-v0.1.apk` を端末へ入れる
+1. `dist/discord-muse-voice-v0.1.1.apk` を端末へ入れる
    (`adb install -r` 等)。旧版からの上書き更新可 (同じdebug鍵)。
 2. アプリで Botトークン / 対象VC ID / bridge_token (16文字以上、
    生成ボタンあり) / ポート / 待ち受けアドレスを設定して保存する。

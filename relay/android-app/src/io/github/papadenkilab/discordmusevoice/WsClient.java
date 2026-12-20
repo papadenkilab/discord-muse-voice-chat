@@ -89,7 +89,7 @@ final class WsClient {
 
     /**
      * 接続先URLを検証する。wss 必須、Discord ホストのみ、userinfo /
-     * fragment 不可、パスは "/" のみ (クエリは可)。不正なら例外。
+     * fragment 不可、パスは "/" か "/<数字>" のみ (クエリは可)。不正なら例外。
      * テスト用に分離。
      */
     static URI validateDiscordWsUrl(String url) throws IOException {
@@ -118,7 +118,11 @@ final class WsClient {
             throw new IOException("invalid websocket port");
         }
         String path = uri.getRawPath();
-        if (path != null && !path.isEmpty() && !"/".equals(path)) {
+        // Voice Gateway の endpoint は "host:port/<channel_id>" 形式で
+        // パスにチャンネルIDが入る。落とすと 404 になるため、
+        // 数字のみのパス (末尾スラッシュ可) だけ許可する。
+        if (path != null && !path.isEmpty() && !"/".equals(path)
+                && !path.matches("/[0-9]+/?")) {
             throw new IOException("invalid websocket path");
         }
         return uri;
@@ -151,7 +155,8 @@ final class WsClient {
         URI uri = validateDiscordWsUrl(url);
         String host = uri.getHost();
         int port = uri.getPort() >= 0 ? uri.getPort() : 443;
-        String path = "/";
+        String path = uri.getRawPath();
+        if (path == null || path.isEmpty()) path = "/";
         if (uri.getRawQuery() != null) path += "?" + uri.getRawQuery();
 
         final long deadlineMs = System.currentTimeMillis() + timeoutMs;

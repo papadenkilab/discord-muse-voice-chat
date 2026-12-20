@@ -14,6 +14,7 @@ public final class LogStore {
     private static final int MAX_LINES = 500;
     private static final ArrayDeque<String> LINES = new ArrayDeque<>();
     private static long version = 0;
+    private static String startupInfo = "";
 
     private LogStore() { }
 
@@ -57,6 +58,22 @@ public final class LogStore {
 
     public static synchronized String text() {
         StringBuilder sb = new StringBuilder();
+        for (String line : LINES) sb.append(line).append('\n');
+        return sb.toString();
+    }
+
+    /** 起動時のIPアドレス等。画面ログでは伏せるが、出力ファイルには含める。
+     *  トークン等の機密はここへ入れないこと。 */
+    public static synchronized void setStartupInfo(String info) {
+        startupInfo = info == null ? "" : info;
+    }
+
+    /** ファイル保存・共有用のログ全文。起動時IPを含む。 */
+    public static synchronized String exportText() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Discord Voice Relay ログ\n");
+        if (!startupInfo.isEmpty()) sb.append(startupInfo).append('\n');
+        sb.append("---\n");
         for (String line : LINES) sb.append(line).append('\n');
         return sb.toString();
     }

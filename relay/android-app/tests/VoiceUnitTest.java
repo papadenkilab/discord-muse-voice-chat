@@ -534,6 +534,10 @@ public class VoiceUnitTest {
                 "wss://gateway.discord.gg/#frag"));
         check("ws url path rejected", !wsUrlOk(
                 "wss://gateway.discord.gg/evil"));
+        check("ws url voice channel path ok", wsUrlOk(
+                "wss://seas.discord.media:443/123456789012345678/?v=8"));
+        check("ws url voice channel path no slash ok", wsUrlOk(
+                "wss://seas.discord.media:443/123456789012345678?v=8"));
         check("ws url ip rejected", !wsUrlOk("wss://127.0.0.1/"));
         check("ws url null rejected", !wsUrlOk(null));
     }

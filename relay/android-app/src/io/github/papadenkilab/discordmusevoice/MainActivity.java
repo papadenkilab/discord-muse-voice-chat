@@ -43,6 +43,7 @@ import java.util.List;
  */
 public class MainActivity extends Activity {
     private static final int REQ_NOTIFICATIONS = 1001;
+    private static final int REQ_SAVE_LOG = 1002;
 
     private EditText botTokenField;
     private EditText vcIdField;
@@ -52,6 +53,7 @@ public class MainActivity extends Activity {
     /** 保存済みトークンが復号不能だったか。空欄保存で消さないため。 */
     private boolean botTokenUnreadable = false;
     private boolean bridgeTokenUnreadable = false;
+    private CheckBox showSecretsBox;
     private TextView statusView;
     private LinearLayout addressLayout;
     private String shownAddresses = "";
@@ -91,10 +93,10 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView notice = new TextView(this);
-        notice.setText("⚠ v0.1: 初版 "
-                + "(reply等の再送を重複保存・二重再生しない)。"
+        notice.setText("⚠ v0.1.1: Voice Gateway接続修正版 "
+                + "(endpointのパスを保持し404を解消)。"
                 + "対象VCに人がいる間だけ参加します (arm64・Android 10以降)。"
-                + "実機未検証です。");
+                + "VC参加と挨拶再生は実機確認済みです。");
         notice.setTextColor(Color.rgb(0xB0, 0x5A, 0x00));
         notice.setPadding(0, 16, 0, 16);
         root.addView(notice);
@@ -127,7 +129,9 @@ public class MainActivity extends Activity {
         bridgeTokenField.setSaveEnabled(false);
 
         CheckBox showSecrets = new CheckBox(this);
+        showSecretsBox = showSecrets;
         showSecrets.setText("トークンを表示する");
+        showSecrets.setChecked(false); // 開いたときは非表示。本人が操作したときだけ表示
         showSecrets.setOnCheckedChangeListener((button, checked) -> {
             int type = checked
                     ? InputType.TYPE_CLASS_TEXT
@@ -196,11 +200,24 @@ public class MainActivity extends Activity {
         clearLogButton.setOnClickListener(v -> LogStore.clear());
         root.addView(clearLogButton);
 
+        LinearLayout logButtons = new LinearLayout(this);
+        logButtons.setOrientation(LinearLayout.HORIZONTAL);
+        Button saveLogButton = new Button(this);
+        saveLogButton.setText("ログを保存");
+        saveLogButton.setOnClickListener(v -> saveLog());
+        logButtons.addView(saveLogButton);
+        Button shareLogButton = new Button(this);
+        shareLogButton.setText("ログを共有");
+        shareLogButton.setOnClickListener(v -> shareLog());
+        logButtons.addView(shareLogButton);
+        root.addView(logButtons);
+
         ScrollView pageScroll = new ScrollView(this);
         pageScroll.setFillViewport(true);
         pageScroll.addView(root);
         setContentView(pageScroll);
         loadSettings();
+        logStartupAddresses();
 
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
@@ -214,6 +231,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // 画面に戻るたびトークンは非表示に戻す (表示は本人の操作時だけ)
+        int hidden = InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD;
+        if (botTokenField != null) botTokenField.setInputType(hidden);
+        if (bridgeTokenField != null) bridgeTokenField.setInputType(hidden);
+        if (showSecretsBox != null) showSecretsBox.setChecked(false);
         handler.post(ticker);
     }
 
@@ -439,6 +462,82 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 起動時のIPv4/IPv6をログへ出力する (画面では伏せ字、出力ファイルには含む)。 */
+    private void logStartupAddresses() {
+        List<String> v4 = new ArrayList<>();
+        List<String> v6 = new ArrayList<>();
+        collectAddresses(v4, v6);
+        String info = "起動時IPアドレス IPv4: "
+                + (v4.isEmpty() ? "(なし)" : String.join(", ", v4))
+                + " / IPv6: "
+                + (v6.isEmpty() ? "(なし)" : String.join(", ", v6));
+        LogStore.setStartupInfo(info);
+        LogStore.add("[ui] " + info);
+    }
+
+    private void collectAddresses(List<String> v4, List<String> v6) {
+        try {
+            for (NetworkInterface ni
+                    : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                for (InetAddress addr
+                        : Collections.list(ni.getInetAddresses())) {
+                    if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()) continue;
+                    String host = addr.getHostAddress();
+                    if (host == null) continue;
+                    int zone = host.indexOf('%');
+                    if (zone >= 0) host = host.substring(0, zone);
+                    if (host.startsWith("2001:db8:") || host.equals("2001:db8::")) continue;
+                    if (addr instanceof Inet4Address) {
+                        if (!v4.contains(host)) v4.add(host);
+                    } else if (addr instanceof Inet6Address) {
+                        if (!v6.contains(host)) v6.add(host);
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void saveLog() {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_TITLE, "voice-relay-log.txt");
+        try {
+            startActivityForResult(intent, REQ_SAVE_LOG);
+        } catch (Exception e) {
+            toast("保存画面を開けませんでした: " + e.getMessage());
+        }
+    }
+
+    private void shareLog() {
+        Intent intent = new Intent(Intent.ACTION_SEND);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_SUBJECT, "Discord Voice Relay ログ");
+        intent.putExtra(Intent.EXTRA_TEXT, LogStore.exportText());
+        try {
+            startActivity(Intent.createChooser(intent, "ログを共有"));
+        } catch (Exception e) {
+            toast("共有できませんでした: " + e.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_SAVE_LOG || resultCode != RESULT_OK
+                || data == null || data.getData() == null) return;
+        try (java.io.OutputStream out =
+                getContentResolver().openOutputStream(data.getData())) {
+            if (out == null) throw new java.io.IOException("出力先を開けません");
+            out.write(LogStore.exportText()
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            toast("ログを保存しました");
+        } catch (Exception e) {
+            toast("ログ保存に失敗しました: " + e.getMessage());
+        }
+    }
+
     private void refreshStatus() {
         boolean running = RelayService.isRunning();
         statusView.setText(running
@@ -462,26 +561,7 @@ public class MainActivity extends Activity {
     private void refreshAddresses(boolean running) {
         List<String> v4 = new ArrayList<>();
         List<String> v6 = new ArrayList<>();
-        try {
-            for (NetworkInterface ni
-                    : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (!ni.isUp() || ni.isLoopback()) continue;
-                for (InetAddress addr
-                        : Collections.list(ni.getInetAddresses())) {
-                    if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()) continue;
-                    String host = addr.getHostAddress();
-                    if (host == null) continue;
-                    int zone = host.indexOf('%');
-                    if (zone >= 0) host = host.substring(0, zone);
-                    if (host.startsWith("2001:db8:") || host.equals("2001:db8::")) continue;
-                    if (addr instanceof Inet4Address) {
-                        if (!v4.contains(host)) v4.add(host);
-                    } else if (addr instanceof Inet6Address) {
-                        if (!v6.contains(host)) v6.add(host);
-                    }
-                }
-            }
-        } catch (Exception ignored) { }
+        collectAddresses(v4, v6);
         String key = running + "|" + v4 + "|" + v6;
         if (key.equals(shownAddresses)) return;
         shownAddresses = key;

@@ -1575,10 +1575,14 @@ final class DiscordVoiceClient {
             } else if (host.contains("://")) {
                 throw new IOException("voice endpoint scheme must be wss");
             }
-            int slash = host.indexOf('/');
-            if (slash >= 0) host = host.substring(0, slash);
             int question = host.indexOf('?');
             if (question >= 0) host = host.substring(0, question);
+            // endpoint は "host:port/<channel_id>" 形式。パスを落とすと
+            // Voice Gateway が 404 を返すため、そのまま保持する
+            // (discord.py も wss://{endpoint}/?v=8 と組み立てる)。
+            while (host.endsWith("/")) {
+                host = host.substring(0, host.length() - 1);
+            }
             String url = "wss://" + host + "/?v=8";
             WsClient.validateDiscordWsUrl(url);
             WsClient client = new WsClient(this);
