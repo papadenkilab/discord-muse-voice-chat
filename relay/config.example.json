@@ -1,0 +1,14 @@
+{
+  "allowed_user_ids": [],
+  "barge_in_enabled": true,
+  "bind_host": "127.0.0.1",
+  "bind_port": 8765,
+  "bridge_token": "ここに16文字以上のランダム文字列 (ワーカーと共有する合言葉)",
+  "data_dir": "data",
+  "discord_bot_token": "ここにDiscord Botトークン (中継側のみ。ワーカーへ渡さない)",
+  "tls_cert_file": "",
+  "tls_key_file": "",
+  "vad_engine": "silero",
+  "vad_silence_seconds": 0,
+  "voice_channel_id": "ここに対象ボイスチャンネルID (数字)"
+}

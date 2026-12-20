@@ -1,0 +1,7 @@
+# 実機確認済みの組み合わせ (HAアドオン版と同一)。版を上げると
+# DAVE復号パッチが壊れる可能性があるため固定する。
+# ffmpeg は不要 (wav/opus返答は自前デコードで再生する)。
+discord.py==2.7.1
+davey==0.1.6
+discord-ext-voice-recv==0.5.2a179
+PyNaCl==1.5.0

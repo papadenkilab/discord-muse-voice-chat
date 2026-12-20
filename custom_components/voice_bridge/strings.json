@@ -1,0 +1,1 @@
+{"config": {"step": {"user": {"title": "Voice Bridge", "description": "音声受け渡しAPIを有効化します。設定項目はありません。"}}, "abort": {"single_instance_allowed": "既に追加されています。"}}}

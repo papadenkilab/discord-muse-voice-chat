@@ -1,0 +1,9 @@
+# 実機確認済みの組み合わせ (2026-09-14)。版を上げると DAVE 復号パッチが壊れる可能性がある
+discord.py==2.7.1
+davey==0.1.6
+discord-ext-voice-recv==0.5.2a179
+PyNaCl==1.5.0
+# 文字起こし (宅内): SenseVoice が既定、faster-whisper は代替
+sherpa-onnx==2.0.4
+faster-whisper==1.2.1
+edge-tts==7.4.2

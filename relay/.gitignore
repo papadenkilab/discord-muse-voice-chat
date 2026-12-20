@@ -1,0 +1,16 @@
+config.json
+data/
+.venv/
+__pycache__/
+*.pyc
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.apk
+.android-sdk/
+build/
+dist/

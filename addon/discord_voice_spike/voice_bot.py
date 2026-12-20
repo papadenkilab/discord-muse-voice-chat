@@ -1,0 +1,1698 @@
+#!/usr/bin/env python3
+"""Discord ボイス常駐ボット (第2段階): 聞く → 文字起こし → 定型返答を読み上げ。
+
+- VCに常駐し、話者ごとにVADで発話を区切る (vad.py。既定はSilero、
+  VAD_ENGINE=energy で従来のエネルギーVAD)
+- 文字起こしは宅内エンジン (既定 SenseVoice / sherpa-onnx、代替 faster-whisper)
+- 返答を合成して再生 (既定 irodori-cpu で宅内合成、代替 edge-tts)。
+  再生中も録音・VADを続け、割り込み発話 (高め閾値で0.4秒有声) を検知したら
+  再生を止めてその発話を処理する (BARGE_IN_ENABLED=0 で従来の半二重)
+- 既定の返答は発話内容を含まない相槌のみ。
+  REPLY_ECHO_TRANSCRIPT=1 のときだけ「『〜』と聞こえました」と復唱する
+  (tts_engine=edge の場合、発話内容が edge-tts 経由で外部送信される。irodori なら宅内完結)
+- MODE=hybrid: 宅内STT/TTSを使わず、発話音声そのものを HA統合
+  voice_bridge API (Supervisor経由 http://supervisor/core/api/voice_bridge/...)
+  へPOSTし、返答音声 (opus/wav) を同APIからポーリング取得してVCで再生する。
+  Discordテキストチャンネルへの投稿はしない。
+  文字起こしと返答合成はVM側で行う。
+  hybrid時はVCに常駐せず、対象VCにBot以外のメンバーがいる間だけ参加する
+  (voice state監視。参加時にjoined、全員退出で退出してleftを送る。
+   返答ポーリングも参加中のみ)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+import wave
+import io
+import time
+from pathlib import Path
+
+import dave_patch
+import stt
+import tts
+import voice_bridge
+from vad import BYTES_PER_SECOND, BargeInDetector, UtteranceSegmenter
+
+logging.basicConfig(
+    level=logging.INFO,
+    stream=sys.stderr,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+# voice-recv の DEBUG はログが膨大になるため常駐では INFO に留める
+logging.getLogger("discord.ext.voice_recv").setLevel(logging.INFO)
+log = logging.getLogger("voice-bot")
+
+ACKS = ["はい、聞こえました。", "なるほど。", "了解です。", "うん、聞いてます。"]
+
+# 常駐運用でキュー・集合が無制限に増えないよう上限を設ける
+UTTERANCE_QUEUE_MAX = 20
+REPLY_QUEUE_MAX = 20
+REMEMBERED_IDS_MAX = 500
+MAX_SPEAKERS = 64
+PLAYBACK_TIMEOUT_SECONDS = 180.0
+POST_ATTEMPTS = 3  # 発話POST・joined/left・返答ダウンロードの再試行回数
+
+
+class BoundedSet:
+    """上限付き集合 (古いものから捨てる)。常駐中のメモリリーク防止。"""
+
+    def __init__(self, max_size: int = REMEMBERED_IDS_MAX) -> None:
+        self.max_size = max_size
+        self._items: dict[str, None] = {}
+
+    def add(self, item: str) -> None:
+        self._items[item] = None
+        while len(self._items) > self.max_size:
+            self._items.pop(next(iter(self._items)))
+
+    def discard(self, item: str) -> None:
+        self._items.pop(item, None)
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def __contains__(self, item: str) -> bool:
+        return item in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+# 許可リストが「設定あり・全項目不正」のときの fail-close 用番兵。
+# 空集合 (=全員許可) に倒れると、設定ミスで全員許可になる fail-open
+# になるため、実在しないID -1 だけの集合にして全員拒否する
+ALLOWED_FAIL_CLOSED = frozenset({-1})
+
+
+def parse_allowed_user_ids(raw: str) -> set[int]:
+    """許可リスト設定 (カンマ/空白区切りのユーザーID) を解析する。
+
+    空なら空集合 = 全員許可 (従来動作)。数値でない項目は警告して無視。
+    ただし項目があるのに有効なIDが1つも無ければ ALLOWED_FAIL_CLOSED
+    を返し、全員拒否する (fail-open防止)。
+    """
+    allowed: set[int] = set()
+    invalid = False
+    for token in (raw or "").replace(",", " ").split():
+        try:
+            allowed.add(int(token))
+        except ValueError:
+            invalid = True
+            print(
+                "[voice-bot] 警告: allowed_user_ids の項目が数値ではありません"
+                " (無視します)",
+                flush=True,
+            )
+    if invalid and not allowed:
+        return set(ALLOWED_FAIL_CLOSED)
+    return allowed
+
+
+def display_name_of(user) -> str:
+    """表示名の出所を統一する (joined の names と発話の name で揃える)。
+
+    display_name (サーバーニックネーム含む) → global_name → name →
+    str(user)。以前は joined が display_name、発話が str(user)
+    (ユーザー名) で、同じ人でも名前が食い違っていた。許可判定は
+    表示名ではなくユーザーID方式が推奨 (同名・改名で崩れない)。
+    名前は挨拶・表示用に過ぎない。
+    """
+    for attr in ("display_name", "global_name", "name"):
+        value = str(getattr(user, attr, "") or "").strip()
+        if value:
+            return value[:30]
+    return str(user).strip()[:30]
+
+
+_FFMPEG_ENV_ALLOWLIST = (
+    "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+)
+# Discord 音声の標準フレーム: 48kHz / 16bit / ステレオ / 20ms
+PCM_FRAME_BYTES = 48000 * 2 * 2 // 50
+
+
+def minimal_ffmpeg_env() -> dict[str, str]:
+    """ffmpeg 子プロセスへ渡す最小環境 (秘密・プロキシ等を継承しない)。"""
+    return {k: os.environ[k] for k in _FFMPEG_ENV_ALLOWLIST
+            if k in os.environ}
+
+
+class FfmpegPcmReader:
+    """ffmpeg を最小環境で起動し、PCMフレームを読む中核部分。
+
+    以前は discord.py の FFmpegPCMAudio が env 引数を持たないため
+    生成の瞬間だけ os.environ 全体を差し替えていたが、他スレッドが
+    その間に環境変数を読んだり子プロセスを起動したりすると
+    空・最小環境を見てしまう競合があった。ここでは自前で
+    subprocess.Popen(env=最小環境) し、親の os.environ には触れない。
+    """
+
+    def __init__(self, path, popen=None, ffmpeg_bin=None) -> None:
+        env = minimal_ffmpeg_env()
+        ffmpeg = ffmpeg_bin or shutil.which(
+            "ffmpeg", path=env.get("PATH") or os.environ.get("PATH"))
+        if not ffmpeg:
+            raise RuntimeError("ffmpeg が見つかりません")
+        self._proc = (popen or subprocess.Popen)(
+            [ffmpeg, "-nostdin", "-v", "error",
+             "-protocol_whitelist", "file,pipe",
+             "-i", str(path),
+             "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=env)
+        self._lock = threading.Lock()
+        self._cleanup_lock = threading.Lock()
+        self._closed = False
+
+    def read(self) -> bytes:
+        """20ms分のPCMを返す。終端では b""、不足分は無音で埋める。"""
+        with self._lock:
+            proc = self._proc
+            if self._closed or proc is None or proc.stdout is None:
+                return b""
+            chunks = []
+            remaining = PCM_FRAME_BYTES
+            while remaining > 0:
+                # read1 は1回の受信分しか返らないことがあるため
+                # フレーム分が揃うまで読み続ける
+                read1 = getattr(proc.stdout, "read1", None)
+                chunk = (read1(remaining) if read1
+                         else proc.stdout.read(remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
+            if not data:
+                return b""
+            if len(data) < PCM_FRAME_BYTES:
+                data += b"\x00" * (PCM_FRAME_BYTES - len(data))
+            return data
+
+    def is_opus(self) -> bool:
+        return False
+
+    def cleanup(self) -> None:
+        # read() がロック保持中にブロックしていても止められるよう、
+        # 先にプロセスを終了させてから読み取り側の後始末をする
+        with self._cleanup_lock:
+            if self._closed:
+                return
+            self._closed = True
+            proc = self._proc
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+        except OSError:
+            pass
+        with self._lock:
+            self._proc = None
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except OSError:
+                pass
+
+
+_ffmpeg_source_class = None
+_ffmpeg_source_lock = threading.Lock()
+
+
+def make_ffmpeg_pcm_audio(path, factory=None, popen=None):
+    """最小環境の ffmpeg で再生する AudioSource を作る。
+
+    factory はテスト用差し替えで、(path, env=最小環境) で呼ばれる。
+    本番では discord.AudioSource のサブクラスに FfmpegPcmReader を
+    組み合わせる (vc.play は AudioSource でないと受け付けない)。
+    親の os.environ は一切変更しない。
+    """
+    if factory is not None:
+        return factory(str(path), env=minimal_ffmpeg_env())
+    global _ffmpeg_source_class
+    with _ffmpeg_source_lock:
+        if _ffmpeg_source_class is None:
+            import discord
+
+            class FfmpegPcmAudio(discord.AudioSource, FfmpegPcmReader):
+                def __init__(self, source_path, popen=None):
+                    FfmpegPcmReader.__init__(
+                        self, source_path, popen=popen)
+
+            _ffmpeg_source_class = FfmpegPcmAudio
+    return _ffmpeg_source_class(path, popen=popen)
+
+
+def is_allowed_speaker(user, allowed_user_ids: set[int]) -> bool:
+    """発話を受け付ける相手か。他Botは常に除外する。"""
+    if user is None or getattr(user, "bot", False):
+        return False
+    if not allowed_user_ids:
+        return True
+    try:
+        return int(user.id) in allowed_user_ids
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+class Config:
+    def __init__(self) -> None:
+        self.mode = os.environ.get("MODE", "hybrid").strip().lower() or "hybrid"
+        self.token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+        self.voice_channel_id = os.environ.get("VOICE_CHANNEL_ID", "").strip()
+        self.stt_engine = (
+            os.environ.get("STT_ENGINE", "sensevoice").strip().lower() or "sensevoice"
+        )
+        self.whisper_model = os.environ.get("WHISPER_MODEL", "small").strip() or "small"
+        self.model_dir = os.environ.get("WHISPER_MODEL_DIR", "/data/whisper-models")
+        self.sensevoice_dir = os.environ.get(
+            "SENSEVOICE_MODEL_DIR", "/data/sensevoice-model"
+        )
+        self.tts_engine = (
+            os.environ.get("TTS_ENGINE", "irodori").strip().lower() or "irodori"
+        )
+        self.tts_voice = (
+            os.environ.get("TTS_VOICE", "ja-JP-NanamiNeural").strip()
+            or "ja-JP-NanamiNeural"
+        )
+        self.irodori_model = (
+            os.environ.get("IRODORI_MODEL", "irodori-tts-v5-mf").strip()
+            or "irodori-tts-v5-mf"
+        )
+        self.irodori_voice_file = os.environ.get("IRODORI_VOICE_FILE", "").strip()
+        try:
+            self.irodori_threads = int(os.environ.get("IRODORI_THREADS", "0"))
+        except ValueError:
+            self.irodori_threads = 0
+        self.irodori_precision = (
+            os.environ.get("IRODORI_PRECISION", "f32").strip().lower() or "f32"
+        )
+        self.echo_transcript = env_flag("REPLY_ECHO_TRANSCRIPT")
+        # 話者名・文字起こし・返答文をログに出すのは明示有効化時のみ。
+        # 既定はメタ情報 (秒数・文字数・ID) だけを出す
+        self.debug_log_content = env_flag("DEBUG_LOG_CONTENT")
+        # 割り込み発話対応は既定ON。明示的に無効値のときだけOFF
+        self.barge_in_enabled = os.environ.get(
+            "BARGE_IN_ENABLED", ""
+        ).strip().lower() not in ("0", "false", "no", "off")
+        # 発話判定: silero (既定、学習済みモデル) / energy (従来の音量閾値)
+        self.vad_engine = (
+            os.environ.get("VAD_ENGINE", "silero").strip().lower() or "silero"
+        )
+        if self.vad_engine not in ("silero", "energy"):
+            print(
+                f"[voice-bot] vad_engine='{self.vad_engine}' は不明な値です。"
+                "silero として扱います",
+                flush=True,
+            )
+            self.vad_engine = "silero"
+        # 無音確定秒数。0以下なら自動 (silero: 0.3 / energy: 0.45)
+        try:
+            self.vad_silence = float(os.environ.get("VAD_SILENCE_SECONDS", "0"))
+        except ValueError:
+            self.vad_silence = 0.0
+        if self.vad_silence <= 0:
+            self.vad_silence = 0.3 if self.vad_engine == "silero" else 0.45
+        # hybrid: HA Core API (Supervisor経由)。トークンはログに出さない
+        # 発話者許可リスト。空なら全員許可 (他Botは常に除外)。
+        # 音声経由でAIへ指示が届くため、家族以外が入れるVCでは設定推奨
+        self.allowed_user_ids = parse_allowed_user_ids(
+            os.environ.get("ALLOWED_USER_IDS", "")
+        )
+        self.supervisor_token = os.environ.get("SUPERVISOR_TOKEN", "").strip()
+        self.ha_api_base = os.environ.get(
+            "HA_API_BASE", voice_bridge.DEFAULT_BASE_URL
+        ).strip() or voice_bridge.DEFAULT_BASE_URL
+
+
+# ---------------------------------------------------------------------------
+# ボット本体
+# ---------------------------------------------------------------------------
+
+
+class VoiceBot:
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.engine = None
+        self.tts_engine = None
+        self.vc = None
+        self.segmenters: dict[int, UtteranceSegmenter] = {}
+        self.barge_detectors: dict[int, BargeInDetector] = {}
+        # Silero VAD (話者ごと)。読み込み失敗時はエネルギーVADへ落とす
+        self._silero_failed = False
+        # 話者ごとの共有Silero判定関数 (区切り用と割り込み用で1モデルを
+        # 共有する。以前は話者ごとに2モデル生成していた)
+        self._voiced_fns: dict[int, object] = {}
+        if cfg.vad_engine == "silero":
+            try:
+                import silero_vad
+
+                silero_vad.load_silero_vad()  # 起動時に読めるか確認だけする
+                print(
+                    "[voice-bot] VAD: Silero"
+                    f" (無音確定 {cfg.vad_silence}秒)",
+                    flush=True,
+                )
+            except Exception as e:  # noqa: BLE001 - VADで常駐を落とさない
+                self._silero_failed = True
+                print(
+                    "[voice-bot] 警告: Silero VADを読み込めませんでした "
+                    f"({type(e).__name__})。"
+                    "エネルギーVADで続行します",
+                    flush=True,
+                )
+        else:
+            print(
+                f"[voice-bot] VAD: エネルギー (無音確定 {cfg.vad_silence}秒)",
+                flush=True,
+            )
+        # on_pcm (受信スレッド) と再生・poll (イベントループ) の競合防止
+        self._audio_lock = threading.Lock()
+        self.names: dict[int, str] = {}
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=UTTERANCE_QUEUE_MAX)
+        self.playing = False
+        self._playback_started_at: float | None = None
+        self._barge_triggered = False
+        # 割り込みで破棄した返答 (遅れて届く同系統の返答も再生しない)
+        self._current_reply: dict | None = None
+        self._discarded_reply_ids = BoundedSet()
+        self._discarded_in_reply_to = BoundedSet()
+        self.ack_cycle = itertools.cycle(ACKS)
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.greeted = False
+        self.tasks_started = False
+        # processed はダウンロード成功後にだけ入れる (失敗した返答を
+        # 処理済みにして消さない)。キュー投入済みは inflight で重複防止
+        self.processed_reply_ids = BoundedSet()
+        self._inflight_reply_ids = BoundedSet()
+        self.reply_queue: asyncio.Queue = asyncio.Queue(maxsize=REPLY_QUEUE_MAX)
+        self._play_lock = asyncio.Lock()
+        self._listening = False
+        self._fatal_code: int | None = None
+        self._tasks: list[asyncio.Task] = []
+        self.bridge = voice_bridge.VoiceBridgeClient(
+            base_url=cfg.ha_api_base, token=cfg.supervisor_token
+        )
+        self.last_reply_id = None  # None=未取得 (初回ポーリングで最新IDだけ拾う)
+        # hybrid入退室検知用。Eventはループ内で遅延生成する
+        self.voice_state_changed: asyncio.Event | None = None
+        self._reply_poll_task: asyncio.Task | None = None
+        self._reply_download_task: asyncio.Task | None = None
+        self._reply_play_task: asyncio.Task | None = None
+        # ダウンロード済み返答 (reply, Path)。再生中に次を先読みする
+        self.prepared_reply_queue: asyncio.Queue = asyncio.Queue(maxsize=2)
+        self._hybrid_joined = False
+        # leave_hybrid の直列化 (supervise と終了処理の競合防止)
+        self._leave_lock = asyncio.Lock()
+        # joined 送信済みで left 未送信か (退出処理がキャンセルされた
+        # 場合に終了処理側で left を送り直すため)
+        self._left_pending = False
+
+    # -- hybrid入退室判定 (モック確認できるよう純粋関数に分離) --
+    @staticmethod
+    def _is_counted_member(member, bot_id, allowed_user_ids) -> bool:
+        if getattr(member, "bot", False):
+            return False
+        try:
+            member_id = int(getattr(member, "id", -1))
+        except (TypeError, ValueError):
+            return False
+        if bot_id is not None and member_id == int(bot_id):
+            return False
+        # 許可リスト設定時は、許可された人がいる間だけ参加する
+        if allowed_user_ids and member_id not in allowed_user_ids:
+            return False
+        return True
+
+    @classmethod
+    def count_humans(cls, members, bot_id=None, allowed_user_ids=None) -> int:
+        """参加判定に数えるメンバー数 (Bot・許可外を除外)。"""
+        return sum(
+            1
+            for member in members or []
+            if cls._is_counted_member(member, bot_id, allowed_user_ids)
+        )
+
+    @classmethod
+    def human_names(cls, members, bot_id=None, allowed_user_ids=None) -> list[str]:
+        """参加者の表示名 (話者別挨拶用。Bot・許可外を除外)。"""
+        names = []
+        for member in members or []:
+            if not cls._is_counted_member(member, bot_id, allowed_user_ids):
+                continue
+            name = display_name_of(member)
+            if name and name not in names:
+                names.append(name)
+        return names
+
+    @classmethod
+    def human_ids(cls, members, bot_id=None, allowed_user_ids=None) -> list[str]:
+        """参加者のユーザーID (VMワーカーの許可リストID方式判定用)。
+
+        表示名は同名・改名で判定が崩れるため、joined には名前と
+        合わせてIDも送る (ログには出さない。Bot・許可外を除外)。
+        """
+        ids = []
+        for member in members or []:
+            if not cls._is_counted_member(member, bot_id, allowed_user_ids):
+                continue
+            member_id = str(int(member.id))
+            if member_id not in ids:
+                ids.append(member_id)
+        return ids
+
+    @staticmethod
+    def hybrid_action(human_count: int, connected: bool) -> str:
+        """入退室判定: 人がいて未参加ならjoin、全員退出で参加中ならleave。"""
+        if human_count > 0 and not connected:
+            return "join"
+        if human_count == 0 and connected:
+            return "leave"
+        return "wait"
+
+    def _state_event(self) -> asyncio.Event:
+        if self.voice_state_changed is None:
+            self.voice_state_changed = asyncio.Event()
+        return self.voice_state_changed
+
+    def notify_voice_state_change(self) -> None:
+        if self.voice_state_changed is not None:
+            self.voice_state_changed.set()
+
+    def _make_voiced_fn(self, uid: int):
+        """話者ごとのSilero判定関数 (区切り/割り込みで共有)。
+
+        Sileroモデル生成は重いため話者ごとに1つだけ作り、同じ
+        パケットへの判定結果をキャッシュして区切りと割り込みの
+        両方で使い回す (割り込みの厳しさはRMS閾値と持続時間で
+        確保する)。使えない場合は None (エネルギー判定)。
+        """
+        if uid in self._voiced_fns:
+            return self._voiced_fns[uid]
+        if self.cfg.vad_engine != "silero" or self._silero_failed:
+            return None
+        try:
+            import silero_vad
+
+            vad = silero_vad.load_silero_vad(threshold=0.5)
+        except Exception as e:  # noqa: BLE001
+            self._silero_failed = True
+            print(
+                "[voice-bot] 警告: Silero VAD生成に失敗 "
+                f"({type(e).__name__})。エネルギーVADで続行します",
+                flush=True,
+            )
+            return None
+        cache: dict = {}
+
+        def voiced_fn(pcm: bytes) -> bool:
+            # 同じパケットオブジェクトへの2回目の判定は再計算しない
+            if cache.get("pcm") is pcm:
+                return cache["result"]
+            result = bool(vad.feed(pcm))
+            cache["pcm"] = pcm
+            cache["result"] = result
+            return result
+
+        self._voiced_fns[uid] = voiced_fn
+        return voiced_fn
+
+    def _drop_speaker(self, uid: int) -> None:
+        self.segmenters.pop(uid, None)
+        self.barge_detectors.pop(uid, None)
+        self._voiced_fns.pop(uid, None)
+        self.names.pop(uid, None)
+
+    def _segmenter(self, uid: int) -> UtteranceSegmenter | None:
+        """話者の区切り器。上限到達で全員発話中なら None (新規を捨てる)。
+
+        以前は上限到達時に全員発話中だと落とせる話者がおらず、
+        そのまま無制限に追加されていた (Sileroモデルも増え続ける)。
+        """
+        seg = self.segmenters.get(uid)
+        if seg is None:
+            if len(self.segmenters) >= MAX_SPEAKERS:
+                # 発話中でない最古の話者を落として上限を守る
+                for old_uid, old_seg in list(self.segmenters.items()):
+                    if not old_seg.in_speech:
+                        self._drop_speaker(old_uid)
+                        break
+                else:
+                    return None  # 全員発話中: 新規話者は受け付けない
+            seg = UtteranceSegmenter(
+                silence=self.cfg.vad_silence,
+                voiced_fn=self._make_voiced_fn(uid),
+            )
+            self.segmenters[uid] = seg
+        return seg
+
+    def _barge_detector(self, uid: int) -> BargeInDetector | None:
+        detector = self.barge_detectors.get(uid)
+        if detector is None:
+            if len(self.barge_detectors) >= MAX_SPEAKERS:
+                return None  # 上限到達: 割り込み判定なしで続行
+            # 割り込みはRMS閾値 + Silero有声 + 持続時間を要求する
+            detector = BargeInDetector(voiced_fn=self._make_voiced_fn(uid))
+            self.barge_detectors[uid] = detector
+        return detector
+
+    # -- 受信 (voice-recv のワーカースレッドから呼ばれる) --
+    def on_pcm(self, user, pcm: bytes) -> None:
+        # 受信スレッドで例外を漏らさない (漏れると聞き取りが止まる)
+        try:
+            self._on_pcm_inner(user, pcm)
+        except Exception as e:  # noqa: BLE001
+            # 例外メッセージ経由で話者名等が漏れないよう型名だけ出す
+            if self.cfg.debug_log_content:
+                log.exception("音声受信処理でエラー")
+            else:
+                log.error("音声受信処理でエラー: %s", type(e).__name__)
+
+    def _on_pcm_inner(self, user, pcm: bytes) -> None:
+        if not is_allowed_speaker(user, self.cfg.allowed_user_ids):
+            return  # 他Bot・許可リスト外の発話は処理しない
+        uid = int(user.id)
+        now = time.monotonic()
+        trigger = False
+        with self._audio_lock:
+            if self.playing and not self.cfg.barge_in_enabled:
+                return  # 従来の半二重: 再生中の音は捨てる
+            seg = self._segmenter(uid)
+            if seg is None:
+                return  # 話者上限 (全員発話中): 新規話者の音は捨てる
+            if len(self.names) >= MAX_SPEAKERS and uid not in self.names:
+                self.names.pop(next(iter(self.names)), None)
+            self.names[uid] = display_name_of(user)
+            if self.playing and not self._barge_triggered:
+                detector = self._barge_detector(uid)
+                if detector is not None and detector.feed(
+                    pcm, now, self._playback_started_at or now
+                ):
+                    self._barge_triggered = True
+                    trigger = True
+            # 再生中も区切りに流し込む。割り込みが確定すれば発話の頭から
+            # そのまま処理でき、確定しなければ再生終了時に捨てる (エコー対策)
+            utterance = seg.feed(pcm, now)
+            if utterance is not None and (
+                not self.playing or self._barge_triggered
+            ):
+                self._enqueue(uid, utterance)
+        if trigger:
+            print(
+                "[voice-bot] 割り込み発話を検知しました。再生を停止します",
+                flush=True,
+            )
+            if self.loop is not None:
+                self.loop.call_soon_threadsafe(self._handle_barge_in, uid)
+            else:
+                self._handle_barge_in(uid)
+
+    def _enqueue(self, uid: int, pcm: bytes) -> None:
+        if self.loop is not None:
+            self.loop.call_soon_threadsafe(self._enqueue_nowait, uid, pcm)
+
+    def _enqueue_nowait(self, uid: int, pcm: bytes) -> None:
+        try:
+            self.queue.put_nowait((uid, pcm, time.monotonic()))
+        except asyncio.QueueFull:
+            print(
+                "[voice-bot] 発話キューが満杯のため1件破棄しました",
+                flush=True,
+            )
+
+    # -- 割り込み発話 (イベントループ側) --
+    def _mark_reply_discarded(self, reply: dict | None) -> None:
+        if not reply:
+            return
+        if reply.get("id") is not None:
+            self._discarded_reply_ids.add(str(reply["id"]))
+        if reply.get("in_reply_to") is not None:
+            self._discarded_in_reply_to.add(str(reply["in_reply_to"]))
+
+    def _is_discarded_reply(self, reply: dict) -> bool:
+        if str(reply.get("id")) in self._discarded_reply_ids:
+            return True
+        in_reply_to = reply.get("in_reply_to")
+        return (
+            in_reply_to is not None
+            and str(in_reply_to) in self._discarded_in_reply_to
+        )
+
+    def discard_pending_replies(self) -> int:
+        """再生キューに残っている古い返答を破棄する。破棄件数を返す。"""
+        discarded = 0
+        self._mark_reply_discarded(self._current_reply)
+        while not self.reply_queue.empty():
+            reply = self.reply_queue.get_nowait()
+            self._mark_reply_discarded(reply)
+            self.reply_queue.task_done()
+            discarded += 1
+        while not self.prepared_reply_queue.empty():
+            reply, path = self.prepared_reply_queue.get_nowait()
+            self._mark_reply_discarded(reply)
+            Path(path).unlink(missing_ok=True)
+            self.prepared_reply_queue.task_done()
+            discarded += 1
+        return discarded
+
+    def _handle_barge_in(self, uid: int) -> None:
+        if not self.playing:
+            return
+        discarded = self.discard_pending_replies()
+        if discarded:
+            print(
+                f"[voice-bot] 割り込みのため未再生の返答 {discarded} 件を"
+                "破棄しました",
+                flush=True,
+            )
+        vc = self.vc
+        if vc is not None:
+            try:
+                vc.stop()
+            except Exception as e:  # noqa: BLE001
+                print(f"[voice-bot] 再生停止エラー: {e!r}", flush=True)
+
+    async def poll_loop(self) -> None:
+        """パケットが止まった話者の発話を確定させる。
+
+        1回の失敗で常駐を落とさない (例外は吸収して次周期へ)。
+        ここが死ぬと無音確定が止まり、発話が一切処理されなくなる。
+        """
+        while True:
+            await asyncio.sleep(0.05)
+            try:
+                if self.playing and not self._barge_triggered:
+                    continue
+                now = time.monotonic()
+                ready: list[tuple[int, bytes]] = []
+                with self._audio_lock:
+                    for uid, seg in list(self.segmenters.items()):
+                        utterance = seg.poll(now)
+                        if utterance is not None:
+                            ready.append((uid, utterance))
+                for uid, utterance in ready:
+                    try:
+                        self.queue.put_nowait((uid, utterance, now))
+                    except asyncio.QueueFull:
+                        print(
+                            "[voice-bot] 発話キューが満杯のため1件破棄しました",
+                            flush=True,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - 1回の失敗で常駐を落とさない
+                if self.cfg.debug_log_content:
+                    log.exception("発話確定ポーリングでエラー")
+                else:
+                    log.error("発話確定ポーリングでエラー: %s",
+                              type(e).__name__)
+
+    # -- 処理 (文字起こし → 投稿 → 読み上げ) --
+    async def process_loop(self, client) -> None:
+        while True:
+            uid, pcm, ended_at = await self.queue.get()
+            try:
+                await self.handle_utterance(client, uid, pcm, ended_at)
+            except Exception as e:  # noqa: BLE001 - 1発話の失敗で常駐を落とさない
+                if self.cfg.debug_log_content:
+                    log.exception("発話処理でエラー")
+                else:
+                    log.error("発話処理でエラー: %s", type(e).__name__)
+            finally:
+                self.queue.task_done()
+
+    async def handle_utterance(self, client, uid: int, pcm: bytes, ended_at: float) -> None:
+        seconds = len(pcm) / BYTES_PER_SECOND
+        name = self.names.get(uid, str(uid))
+        if self.cfg.mode == "hybrid":
+            # 話者名・ユーザーIDはログに出さない (APIへだけ送る。
+            # IDはVMワーカーの許可リストID方式判定用)
+            print(f"[voice-bot] {seconds:.1f}秒の発話 → voice_bridgeへ送信", flush=True)
+            if self.cfg.debug_log_content:
+                print(f"[voice-bot] (debug) 話者: {name} (id={uid})", flush=True)
+            await self.post_audio(name, pcm, seconds, user_id=uid)
+            return
+        # 文字起こしが固まっても常駐を止めないよう期限を課す
+        # (エンジン側でも期限付き。ここは呼び出し側の最終防衛)
+        text = await asyncio.wait_for(
+            asyncio.to_thread(self.engine.transcribe, pcm),
+            timeout=getattr(stt, "transcribe_timeout_for", lambda _n: 180)(
+                len(pcm)) + 30)
+        t_transcribed = time.monotonic()
+        print(
+            f"[voice-bot] {seconds:.1f}秒の発話を文字起こし "
+            f"({self.engine.name} {t_transcribed - ended_at:.1f}秒、"
+            f"{len(text or '')}文字)",
+            flush=True,
+        )
+        if not text:
+            return
+        if self.cfg.debug_log_content:
+            print(f"[voice-bot] (debug) 文字起こし: 「{text}」", flush=True)
+
+        if self.cfg.echo_transcript:
+            reply = f"「{text[:100]}」と聞こえました。"
+        else:
+            reply = next(self.ack_cycle)
+        if self.cfg.debug_log_content:
+            print(f"[voice-bot] (debug) 返答: 「{reply}」", flush=True)
+        await self.speak(reply)
+        print(
+            f"[voice-bot] 返答再生開始まで発話終了から "
+            f"{time.monotonic() - ended_at:.1f}秒",
+            flush=True,
+        )
+
+    @staticmethod
+    def pcm48k_stereo_to_16k_mono(pcm: bytes) -> bytes:
+        """48kHz/16bit/stereo PCM を 16kHz/16bit/mono PCM に変換する。
+
+        VM側SenseVoiceは16kHzモノラル前提のため精度影響はなく、
+        送信サイズが1/6になる (遅延短縮)。
+        """
+        # フレーム境界 (4バイト) に切り詰める
+        pcm = pcm[: len(pcm) - (len(pcm) % 4)]
+        try:
+            import audioop
+
+            mono = audioop.tomono(pcm, 2, 0.5, 0.5)
+            converted, _ = audioop.ratecv(mono, 2, 1, 48000, 16000, None)
+            return converted
+        except ImportError:
+            # audioop が無い環境 (Python 3.13+) 向けの素朴な変換:
+            # L/R平均でモノラル化し、3サンプル平均で1/3に間引く
+            import array
+
+            samples = array.array("h")
+            samples.frombytes(pcm)
+            if sys.byteorder == "big":
+                samples.byteswap()
+            mono = [
+                (samples[i] + samples[i + 1]) // 2
+                for i in range(0, len(samples), 2)
+            ]
+            out = array.array(
+                "h",
+                (
+                    (mono[i] + mono[i + 1] + mono[i + 2]) // 3
+                    for i in range(0, len(mono) - 2, 3)
+                ),
+            )
+            if sys.byteorder == "big":
+                out.byteswap()
+            return out.tobytes()
+
+    @classmethod
+    def pcm_to_wav(cls, pcm: bytes) -> bytes:
+        """発話PCM (48kHz/16bit/stereo) を16kHzモノラルwavバイト列にする。"""
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(cls.pcm48k_stereo_to_16k_mono(pcm))
+        return buf.getvalue()
+
+    @staticmethod
+    def reply_suffix(reply: dict, data: bytes) -> str:
+        """返答音声ファイルの拡張子を決める (ffmpeg再生用)。
+
+        reply情報の filename 系フィールドがあればその拡張子を優先し、
+        無ければ中身 (マジックバイト) で判定する。opus/wav 両対応。
+        """
+        allowed = {".opus", ".ogg", ".wav", ".mp3", ".m4a", ".flac"}
+        for key in ("filename", "file_name", "name", "file"):
+            value = reply.get(key)
+            if isinstance(value, str) and "." in value:
+                suffix = "." + value.rsplit(".", 1)[-1].lower()
+                if suffix in allowed:
+                    return suffix
+        if data.startswith(b"OggS"):
+            return ".opus" if b"OpusHead" in data[:64] else ".ogg"
+        if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+            return ".wav"
+        if data.startswith(b"fLaC"):
+            return ".flac"
+        if data.startswith(b"ID3") or data[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+            return ".mp3"
+        return ".wav"
+
+    @staticmethod
+    async def _with_retry(description: str, factory):
+        """factory() を最大 POST_ATTEMPTS 回試す (間隔 1秒→3秒)。
+
+        応答だけ失われた場合の二重登録は冪等キー (client_id) で統合側が防ぐ。
+        全て失敗したら最後の例外を上げる。
+        """
+        delay = 1.0
+        for attempt in range(1, POST_ATTEMPTS + 1):
+            try:
+                return await factory()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                if attempt >= POST_ATTEMPTS:
+                    raise
+                print(
+                    f"[voice-bot] {description}に失敗 ({attempt}/{POST_ATTEMPTS}): {e}。"
+                    f"{delay:.0f}秒後に再試行します",
+                    flush=True,
+                )
+                await asyncio.sleep(delay)
+                delay *= 3
+
+    async def post_audio(self, name: str, pcm: bytes, seconds: float,
+                         user_id=None) -> None:
+        """hybrid: 発話wavを voice_bridge API へPOSTする (再試行あり)。
+
+        user_id はVMワーカーの許可リストID方式判定用に名前と合わせて
+        送る (表示名だけでは同名・改名で判定が崩れるため)。
+        """
+        wav = self.pcm_to_wav(pcm)
+        client_id = uuid.uuid4().hex
+        try:
+            utterance_id = await self._with_retry(
+                "発話送信",
+                lambda: self.bridge.post_utterance(
+                    name, seconds, wav, client_id=client_id,
+                    user_id=user_id,
+                ),
+            )
+            print(f"[voice-bot] 発話を送信しました (id={utterance_id})", flush=True)
+        except Exception as e:  # noqa: BLE001 - 失敗しても常駐は落とさない
+            print(f"[voice-bot] 発話送信エラー (voice_bridge): {e}", flush=True)
+
+    async def post_bridge_event(self, event_type: str,
+                                names: list[str] | None = None,
+                                user_ids: list[str] | None = None) -> None:
+        """hybrid: 入退室イベントを voice_bridge へ通知する (再試行あり)。
+
+        joined には表示名 (挨拶用) とユーザーID (VMワーカーの
+        許可リストID方式判定用) の両方を送る。名前もIDも無い参加は
+        ワーカー側で許可リスト設定時に拒否される (fail-close) ため、
+        ここで送り忘れるとID方式の許可リストが機能しない。
+        """
+        label = {"joined": "参加", "left": "退出"}.get(event_type, event_type)
+        payload: dict = {}
+        if names:
+            payload["names"] = names
+        if user_ids:
+            payload["user_ids"] = [str(v) for v in user_ids]
+        payload = payload or None
+        client_id = uuid.uuid4().hex
+        try:
+            await self._with_retry(
+                f"{label}イベント送信",
+                lambda: self.bridge.post_event(
+                    event_type, payload, client_id=client_id
+                ),
+            )
+            print(f"[voice-bot] {label}イベントを送信しました", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(
+                f"[voice-bot] {label}イベント送信エラー (voice_bridge): {e}",
+                flush=True,
+            )
+
+    async def post_joined_event(self, names: list[str] | None = None,
+                                user_ids: list[str] | None = None) -> None:
+        await self.post_bridge_event("joined", names, user_ids)
+
+    async def post_left_event(self) -> None:
+        await self.post_bridge_event("left")
+
+    async def speak(self, text: str) -> None:
+        if self.vc is None or not self.vc.is_connected():
+            print("[voice-bot] VC未接続のため読み上げを省略します", flush=True)
+            return
+        t0 = time.monotonic()
+        path = await asyncio.to_thread(self.tts_engine.synthesize, text)
+        print(
+            f"[voice-bot] {self.tts_engine.name} 合成 {time.monotonic() - t0:.1f}秒",
+            flush=True,
+        )
+        await self.play_path(path)
+
+    async def play_path(self, path: Path) -> None:
+        """音声ファイルを再生する。同時再生はロックで直列化し、
+        完了コールバックが来ない場合はタイムアウトで止める。"""
+        async with self._play_lock:
+            await self._play_path_locked(path)
+
+    async def _play_path_locked(self, path: Path) -> None:
+
+        if self.vc is None or not self.vc.is_connected():
+            print("[voice-bot] VC未接続のため再生を省略します", flush=True)
+            path.unlink(missing_ok=True)
+            return
+        done = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        play_error: list = []
+
+        def _after(err) -> None:
+            if err is not None:
+                play_error.append(err)
+            loop.call_soon_threadsafe(done.set)
+
+        self.playing = True
+        self._playback_started_at = time.monotonic()
+        self._barge_triggered = False
+        with self._audio_lock:
+            for detector in self.barge_detectors.values():
+                detector.reset()
+        try:
+            self.vc.play(make_ffmpeg_pcm_audio(path), after=_after)
+            try:
+                await asyncio.wait_for(
+                    done.wait(), timeout=PLAYBACK_TIMEOUT_SECONDS
+                )
+            except TimeoutError:
+                print(
+                    "[voice-bot] 再生がタイムアウトしたため停止します",
+                    flush=True,
+                )
+                try:
+                    self.vc.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            if play_error:
+                print(f"[voice-bot] 再生エラー: {play_error[0]!r}", flush=True)
+        finally:
+            barged = self._barge_triggered
+            self.playing = False
+            self._playback_started_at = None
+            self._barge_triggered = False
+            with self._audio_lock:
+                for detector in self.barge_detectors.values():
+                    detector.reset()
+                if not barged:
+                    # 割り込みでなければ再生中に溜まった音はエコーとして捨てる。
+                    # 割り込み時は発話の途中なので区切り状態を残し、
+                    # 続きを聞いて通常どおり確定させる
+                    for seg in self.segmenters.values():
+                        seg.reset()
+            path.unlink(missing_ok=True)
+
+    # -- hybrid: voice_bridge から返答音声 (opus/wav) を受信 --
+    async def reply_poll_loop(self) -> None:
+        """repliesをロングポーリング (wait=25) で待ち、新着を再生キューへ入れる。
+
+        初回は最新IDだけ取得し、起動前の古い返答は再生しない。
+        統合がwait未対応で即時空応答が返る場合や
+        接続失敗時は、0.3秒間隔ポーリングにフォールバックする。
+        VC退出時はタスクごとキャンセルされる。
+        """
+        while True:
+            started = time.monotonic()
+            try:
+                wait = None if self.last_reply_id is None else 25
+                replies, latest = await self.bridge.fetch_replies(
+                    after=self.last_reply_id, wait=wait
+                )
+                if self.last_reply_id is None:
+                    self.last_reply_id = latest if latest is not None else 0
+                    print(
+                        f"[voice-bot] voice_bridge 接続OK (最新reply id={self.last_reply_id})",
+                        flush=True,
+                    )
+                else:
+                    # ストア側IDが巻き戻っていたら追従する (relayと共通仕様。
+                    # 残すと新しいID空間の同じIDが処理済みとして捨てられ、
+                    # 返答が再生されなくなる)
+                    if latest is not None and not replies:
+                        try:
+                            if int(latest) < int(self.last_reply_id):
+                                print(
+                                    "[voice-bot] 返答IDの巻き戻りを検知。"
+                                    f"{self.last_reply_id} -> {latest}",
+                                    flush=True,
+                                )
+                                self.last_reply_id = latest
+                                self.processed_reply_ids.clear()
+                                self._inflight_reply_ids.clear()
+                                self._discarded_reply_ids.clear()
+                                self._discarded_in_reply_to.clear()
+                        except (TypeError, ValueError):
+                            pass
+                    # 文単位で複数replyが届いてもID順にキューへ入れ、順序を保つ。
+                    # processed 化はダウンロード成功後 (reply_download_loop)。
+                    # ここでは inflight で重複投入だけ防ぐ
+                    advanced = self.last_reply_id
+                    for reply in sorted(replies, key=lambda r: str(r["id"]).zfill(20)):
+                        rid = str(reply["id"])
+                        if rid in self.processed_reply_ids or rid in self._inflight_reply_ids:
+                            advanced = reply["id"]
+                            continue
+                        if self._is_discarded_reply(reply):
+                            # 割り込みで破棄した返答の続きは再生しない
+                            self.processed_reply_ids.add(rid)
+                            advanced = reply["id"]
+                            continue
+                        try:
+                            self.reply_queue.put_nowait(reply)
+                        except asyncio.QueueFull:
+                            # 満杯分は last_reply_id を進めず次回ポーリングで
+                            # 取り直す (処理済みにして消さない)
+                            print(
+                                "[voice-bot] 返答キューが満杯のため残りは次回取得します",
+                                flush=True,
+                            )
+                            break
+                        self._inflight_reply_ids.add(rid)
+                        advanced = reply["id"]
+                    else:
+                        if latest is not None:
+                            advanced = latest
+                    self.last_reply_id = advanced
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - 再試行し続ける
+                now = time.monotonic()
+                if now - getattr(self, "_last_poll_error_log", 0) >= 60:
+                    self._last_poll_error_log = now
+                    print(
+                        f"[voice-bot] voice_bridge ポーリングエラー: {e}",
+                        flush=True,
+                    )
+                await asyncio.sleep(0.3)
+                continue
+            # ロングポーリングが効いていれば応答まで時間が掛かる。
+            # 即時空応答 (wait未対応) のときだけ間隔を空けて忙回転を防ぐ
+            if time.monotonic() - started < 1.0:
+                await asyncio.sleep(0.3)
+
+    def _reply_tasks_alive(self) -> bool:
+        tasks = (
+            self._reply_poll_task,
+            self._reply_download_task,
+            self._reply_play_task,
+        )
+        return all(t is not None and not t.done() for t in tasks)
+
+    async def _cancel_and_wait(self, tasks, timeout: float = 10.0) -> None:
+        """タスクをキャンセルして完了まで待つ (上限付き)。
+
+        キャンセルだけして即再作成すると、旧タスクが新タスクと
+        並行してキュー・カーソルを触る競合が起きるため、再作成前に
+        必ず完了を待つ。無限に待たないよう上限を付け、超過時は
+        ログして先へ進む。
+        """
+        live = [t for t in tasks if t is not None and not t.done()]
+        for task in live:
+            task.cancel()
+        if not live:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*live, return_exceptions=True),
+                timeout=timeout)
+        except TimeoutError:
+            print("[voice-bot] 警告: 旧返答タスクの終了待ちが"
+                  f"{timeout:.0f}秒を超えました", flush=True)
+
+    async def start_reply_tasks(self, *, reset_cursor: bool = True) -> None:
+        """hybrid: VC参加中だけ返答ポーリング/再生タスクを動かす。
+
+        3タスクのどれか1つでも死んでいたら、生き残りを止めて全て
+        作り直す (一部死亡のまま無言で返答が止まるのを防ぐ)。
+        reset_cursor=False は参加中の復旧用で、カーソルとキューを
+        保持して続きから再開する。
+        """
+        if self._reply_tasks_alive():
+            return
+        # 旧タスクのキャンセル完了を待ってから作り直す (競合防止)
+        await self._cancel_and_wait((
+            self._reply_poll_task,
+            self._reply_download_task,
+            self._reply_play_task,
+        ))
+        # 死んだタスクが掴んでいた分の inflight は残すと重複防止に
+        # 引っかかり続けるため、復旧時は捨てる (カーソルは進んでいる
+        # ので再取得はされない。その1件は諦めて次から再生する)
+        self._inflight_reply_ids = BoundedSet()
+        if reset_cursor:
+            # 参加前の古い返答は再生しない (初回ポーリングで最新IDだけ拾う)
+            self.last_reply_id = None
+            while not self.reply_queue.empty():
+                self.reply_queue.get_nowait()
+                self.reply_queue.task_done()
+            while not self.prepared_reply_queue.empty():
+                _reply, path = self.prepared_reply_queue.get_nowait()
+                Path(path).unlink(missing_ok=True)
+                self.prepared_reply_queue.task_done()
+        self._reply_poll_task = asyncio.create_task(self.reply_poll_loop())
+        self._reply_download_task = asyncio.create_task(
+            self.reply_download_loop()
+        )
+        self._reply_play_task = asyncio.create_task(self.reply_play_loop())
+
+    async def ensure_reply_tasks(self) -> None:
+        """参加中に返答タスクが死んでいたらカーソル保持で再起動する。"""
+        if self._hybrid_joined and not self._reply_tasks_alive():
+            print(
+                "[voice-bot] 返答タスクの停止を検知。再起動します",
+                flush=True,
+            )
+            await self.start_reply_tasks(reset_cursor=False)
+
+    async def stop_reply_tasks(self) -> None:
+        tasks = [
+            t
+            for t in (
+                self._reply_poll_task,
+                self._reply_download_task,
+                self._reply_play_task,
+            )
+            if t is not None and not t.done()
+        ]
+        self._reply_poll_task = None
+        self._reply_download_task = None
+        self._reply_play_task = None
+        await self._cancel_and_wait(tasks)
+        while not self.reply_queue.empty():
+            self.reply_queue.get_nowait()
+            self.reply_queue.task_done()
+        while not self.prepared_reply_queue.empty():
+            _reply, path = self.prepared_reply_queue.get_nowait()
+            Path(path).unlink(missing_ok=True)
+            self.prepared_reply_queue.task_done()
+
+    async def reply_download_loop(self) -> None:
+        """返答音声を順序どおり先読みダウンロードする (再生と並行)。
+
+        文単位で複数replyが届いても、単一ループで処理するので
+        ダウンロード順・再生順はID順のまま保たれる。
+        """
+        while True:
+            reply = await self.reply_queue.get()
+            rid = str(reply["id"])
+            try:
+                if self._is_discarded_reply(reply):
+                    self.processed_reply_ids.add(rid)
+                    continue
+                audio_bytes = await self._with_retry(
+                    "返答音声の取得",
+                    lambda: self.bridge.download_reply(reply["id"]),
+                )
+                if self._is_discarded_reply(reply):
+                    # ダウンロード中に割り込みが入った古い返答は捨てる
+                    self.processed_reply_ids.add(rid)
+                    continue
+                suffix = self.reply_suffix(reply, audio_bytes)
+                fd, name = tempfile.mkstemp(suffix=suffix, prefix="voice-reply-")
+                with os.fdopen(fd, "wb") as f:
+                    f.write(audio_bytes)
+                # ダウンロード成功後に初めて処理済みにする
+                self.processed_reply_ids.add(rid)
+                await self.prepared_reply_queue.put((reply, Path(name)))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                # 再試行しても取れなかった返答は、ここで初めて諦めて
+                # 処理済みにする (無限に取り直して順序を止めない)
+                self.processed_reply_ids.add(rid)
+                print(f"[voice-bot] 返答音声の取得エラー: {e}", flush=True)
+            finally:
+                self._inflight_reply_ids.discard(rid)
+                self.reply_queue.task_done()
+
+    async def reply_play_loop(self) -> None:
+        """ダウンロード済み返答を順序どおり再生する。"""
+        while True:
+            reply, path = await self.prepared_reply_queue.get()
+            try:
+                if self._is_discarded_reply(reply):
+                    Path(path).unlink(missing_ok=True)
+                    continue
+                self._current_reply = reply
+                # 返答文はログに出さない
+                print(
+                    f"[voice-bot] 返答を再生します (id={reply['id']})",
+                    flush=True,
+                )
+                await self.play_path(path)
+            except asyncio.CancelledError:
+                Path(path).unlink(missing_ok=True)
+                raise
+            except Exception as e:  # noqa: BLE001
+                print(f"[voice-bot] 返答音声の再生エラー: {e}", flush=True)
+                Path(path).unlink(missing_ok=True)
+            finally:
+                self._current_reply = None
+                self.prepared_reply_queue.task_done()
+
+    # -- 接続管理 --
+    async def run(self) -> int:
+        import discord
+        from discord.ext import voice_recv
+
+        self.loop = asyncio.get_running_loop()
+        if self.cfg.mode == "hybrid":
+            print("[voice-bot] hybridモード: 宅内STTは使いません (VM側で文字起こし)", flush=True)
+        else:
+          try:
+            self.engine = await asyncio.to_thread(
+                stt.load_engine,
+                self.cfg.stt_engine,
+                self.cfg.whisper_model,
+                self.cfg.model_dir,
+                self.cfg.sensevoice_dir,
+            )
+          except Exception as e:  # noqa: BLE001 - 原因を出して止める (自動切替なし)
+            print(f"[voice-bot] 文字起こしエンジンの準備に失敗しました: {e}", flush=True)
+            return 1
+        if self.cfg.mode == "hybrid":
+            print("[voice-bot] hybridモード: 宅内TTSは使いません (VM側で合成)", flush=True)
+        else:
+            try:
+                  self.tts_engine = await asyncio.to_thread(
+                      tts.load_tts,
+                      self.cfg.tts_engine,
+                      self.cfg.tts_voice,
+                      self.cfg.irodori_model,
+                      self.cfg.irodori_voice_file,
+                      self.cfg.irodori_threads,
+                      self.cfg.irodori_precision,
+                  )
+            except Exception as e:  # noqa: BLE001 - 原因を出して止める (自動切替なし)
+                  print(f"[voice-bot] 読み上げエンジンの準備に失敗しました: {e}", flush=True)
+                  return 1
+
+        intents = discord.Intents.default()
+        intents.voice_states = True
+        client = discord.Client(intents=intents)
+        bot = self
+
+        def make_sink():
+            class Sink(voice_recv.AudioSink):
+                def wants_opus(self) -> bool:
+                    return False
+
+                def write(self, user, data) -> None:
+                    bot.on_pcm(user, data.pcm)
+
+                def cleanup(self) -> None:
+                    pass
+
+            return Sink()
+
+        async def disconnect_vc() -> None:
+            """VC接続を確実に畳む (listen失敗後の再接続詰まり防止)。"""
+            vc = bot.vc
+            bot.vc = None
+            bot._listening = False
+            if vc is not None:
+                try:
+                    vc.stop_listening()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await vc.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        async def fatal_channel_type(channel) -> None:
+            """チャンネル種別違いは設定ミスなので、無反応で常駐せず
+            明示エラーでプロセスを終了させる。"""
+            print(
+                f"[voice-bot] エラー: チャンネル {bot.cfg.voice_channel_id} は"
+                f"ボイスチャンネルではありません ({type(channel).__name__})。"
+                "voice_channel_id の設定を確認してください。終了します",
+                flush=True,
+            )
+            bot._fatal_code = 2
+            await client.close()
+
+        async def supervise() -> None:
+            channel_id = int(bot.cfg.voice_channel_id)
+            backoff = 5
+            while True:
+                try:
+                    channel = client.get_channel(
+                        channel_id
+                    ) or await client.fetch_channel(channel_id)
+                    if not isinstance(channel, discord.VoiceChannel):
+                        await fatal_channel_type(channel)
+                        return
+                    bot.vc = await channel.connect(
+                        cls=voice_recv.VoiceRecvClient, self_deaf=False
+                    )
+                    try:
+                        bot.vc.listen(make_sink())
+                    except Exception:
+                        # 接続済み・未listen のまま残すと再接続できず詰まる
+                        await disconnect_vc()
+                        raise
+                    bot._listening = True
+                    print(
+                        "[voice-bot] 対象VCに参加しました。"
+                        "話しかけてください"
+                        + (f" (#{channel.name})"
+                           if bot.cfg.debug_log_content else ""),
+                        flush=True,
+                    )
+                    backoff = 5
+                    if not bot.greeted:
+                        bot.greeted = True
+                        await bot.speak("聞こえています。話しかけてください。")
+                    while (
+                        bot.vc is not None
+                        and bot.vc.is_connected()
+                        and bot._listening
+                    ):
+                        await asyncio.sleep(5)
+                    print("[voice-bot] VCから切断されました。再接続します", flush=True)
+                    await disconnect_vc()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    print(
+                        f"[voice-bot] 接続エラー: {e!r}。"
+                        f"{backoff}秒後に再試行します",
+                        flush=True,
+                    )
+                    await disconnect_vc()
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+
+        async def leave_hybrid(post_left: bool = True) -> None:
+            """hybrid: 返答ポーリングを止めてVCから退出し、leftを送る。
+
+            supervise と終了処理が同時に呼んでも直列化する。先行した
+            退出で参加状態が畳まれていれば後続は left を再送しない。
+            """
+            async with bot._leave_lock:
+                was_joined = bot._hybrid_joined or bot.vc is not None
+                await bot.stop_reply_tasks()
+                vc = bot.vc
+                bot.vc = None
+                bot._listening = False
+                bot._hybrid_joined = False
+                bot.playing = False
+                bot._playback_started_at = None
+                bot._barge_triggered = False
+                bot._current_reply = None
+                with bot._audio_lock:
+                    bot.segmenters.clear()
+                    bot.barge_detectors.clear()
+                    bot._voiced_fns.clear()
+                    bot.names.clear()
+                while not bot.queue.empty():
+                    bot.queue.get_nowait()
+                    bot.queue.task_done()
+                if vc is not None:
+                    try:
+                        await vc.disconnect()
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[voice-bot] VC退出エラー: {e!r}", flush=True)
+                if post_left and (was_joined or bot._left_pending):
+                    await bot.post_left_event()
+                    bot._left_pending = False
+
+        async def supervise_hybrid() -> None:
+            """hybrid: 対象VCにBot以外のメンバーがいる間だけ参加する。
+
+            voice stateイベントで即時判定し、取りこぼし対策に5秒間隔でも
+            再判定する。起動時に既に人がいればそのまま参加する。
+            """
+            channel_id = int(bot.cfg.voice_channel_id)
+            backoff = 5
+            announced_waiting = False
+            while True:
+                try:
+                    event = bot._state_event()
+                    event.clear()
+                    channel = client.get_channel(
+                        channel_id
+                    ) or await client.fetch_channel(channel_id)
+                    if not isinstance(channel, discord.VoiceChannel):
+                        await fatal_channel_type(channel)
+                        return
+                    bot_id = client.user.id if client.user is not None else None
+                    humans = bot.count_humans(
+                        channel.members, bot_id, bot.cfg.allowed_user_ids
+                    )
+                    connected = (
+                        bot.vc is not None
+                        and bot.vc.is_connected()
+                        and bot._listening
+                    )
+                    if bot._hybrid_joined and not connected and humans == 0:
+                        # 切断されたまま全員退出していた場合の後始末
+                        print(
+                            "[voice-bot] VC切断中に全員退出したため待機に戻ります",
+                            flush=True,
+                        )
+                        await leave_hybrid(post_left=True)
+                        connected = False
+                    action = bot.hybrid_action(humans, connected)
+                    if action == "join":
+                        if bot._hybrid_joined:
+                            # 予期しない切断からの再参加: 前回分を閉じてから入る
+                            print(
+                                "[voice-bot] VCから切断されました。再参加します",
+                                flush=True,
+                            )
+                            await leave_hybrid(post_left=True)
+                        bot.vc = await channel.connect(
+                            cls=voice_recv.VoiceRecvClient, self_deaf=False
+                        )
+                        try:
+                            bot.vc.listen(make_sink())
+                        except Exception:
+                            # 接続済み・未listen のまま「参加中」判定に
+                            # ならないよう畳んでから再試行へ回す
+                            await disconnect_vc()
+                            raise
+                        bot._listening = True
+                        bot._hybrid_joined = True
+                        announced_waiting = False
+                        backoff = 5
+                        print(
+                            "[voice-bot] 対象VCにメンバーを検知して"
+                            "参加しました。話しかけてください"
+                            + (f" (#{channel.name})"
+                               if bot.cfg.debug_log_content else ""),
+                            flush=True,
+                        )
+                        await bot.start_reply_tasks()
+                        bot._left_pending = True
+                        await bot.post_joined_event(
+                            bot.human_names(
+                                channel.members,
+                                bot_id,
+                                bot.cfg.allowed_user_ids,
+                            ),
+                            bot.human_ids(
+                                channel.members,
+                                bot_id,
+                                bot.cfg.allowed_user_ids,
+                            ))
+                    elif action == "leave":
+                        print(
+                            "[voice-bot] 全員退出したためVCから退出します",
+                            flush=True,
+                        )
+                        await leave_hybrid(post_left=True)
+                    elif humans == 0 and not announced_waiting:
+                        announced_waiting = True
+                        print(
+                            "[voice-bot] 対象VCは無人のため待機中です"
+                            " (メンバーが入ったら参加します)"
+                            + (f" (#{channel.name})"
+                               if bot.cfg.debug_log_content else ""),
+                            flush=True,
+                        )
+                    # 参加中に返答タスクの一部が死んでいたら復旧する
+                    # (5秒間隔の再判定ごとに確認)
+                    if connected and bot._hybrid_joined:
+                        await bot.ensure_reply_tasks()
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=5)
+                    except TimeoutError:
+                        pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    print(
+                        f"[voice-bot] hybrid接続エラー: {e!r}。"
+                        f"{backoff}秒後に再試行します",
+                        flush=True,
+                    )
+                    if bot.vc is not None and not bot._listening:
+                        # 中途半端な接続を畳む (次回判定で再参加できる)
+                        await leave_hybrid(post_left=bot._hybrid_joined)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 60)
+
+        @client.event
+        async def on_voice_state_update(member, before, after) -> None:
+            if bot.cfg.mode != "hybrid":
+                return
+            target = int(bot.cfg.voice_channel_id)
+            channel_ids = {
+                getattr(before.channel, "id", None),
+                getattr(after.channel, "id", None),
+            }
+            if target in channel_ids:
+                bot.notify_voice_state_change()
+
+        @client.event
+        async def on_ready() -> None:
+            print(
+                "[voice-bot] ログインしました"
+                + (f": {client.user}" if bot.cfg.debug_log_content else ""),
+                flush=True,
+            )
+            if bot.tasks_started:
+                return
+            bot.tasks_started = True
+            if bot.cfg.mode == "hybrid":
+                bot._tasks.append(asyncio.create_task(supervise_hybrid()))
+            else:
+                bot._tasks.append(asyncio.create_task(supervise()))
+            bot._tasks.append(asyncio.create_task(bot.poll_loop()))
+            bot._tasks.append(asyncio.create_task(bot.process_loop(client)))
+            # hybridの返答ポーリングはVC参加時にstart_reply_tasksで開始する
+
+        stop = asyncio.Event()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self.loop.add_signal_handler(sig, stop.set)
+
+        async def shutdown() -> None:
+            for task in bot._tasks:
+                task.cancel()
+            if bot._tasks:
+                await asyncio.gather(*bot._tasks, return_exceptions=True)
+                bot._tasks.clear()
+            if bot.cfg.mode == "hybrid" and (
+                bot._hybrid_joined or bot.vc is not None
+            ):
+                await leave_hybrid(post_left=True)
+            else:
+                await bot.stop_reply_tasks()
+                await disconnect_vc()
+            await bot.bridge.close()
+            if bot.tts_engine is not None and hasattr(bot.tts_engine, "close"):
+                await asyncio.to_thread(bot.tts_engine.close)
+                bot.tts_engine = None
+
+        async def wait_stop() -> None:
+            await stop.wait()
+            print("[voice-bot] 終了シグナルを受けました。退出します", flush=True)
+            try:
+                await asyncio.wait_for(shutdown(), timeout=30)
+            except TimeoutError:
+                print("[voice-bot] 終了処理がタイムアウトしました", flush=True)
+            await client.close()
+
+        stop_task = asyncio.create_task(wait_stop())
+        try:
+            await client.start(self.cfg.token)
+        finally:
+            stop_task.cancel()
+            if bot.tts_engine is not None and hasattr(bot.tts_engine, "close"):
+                await asyncio.to_thread(bot.tts_engine.close)
+                bot.tts_engine = None
+            await bot.bridge.close()
+        print(
+            f"[voice-bot] 終了しました (DAVE復号失敗 合計 {dave_patch.fail_count} 回)",
+            flush=True,
+        )
+        return bot._fatal_code or 0
+
+
+def main() -> int:
+    cfg = Config()
+    # 子プロセス (ffmpeg / TTS worker) へ秘密を継承させない。
+    # 必要な値は cfg / bridge が保持している
+    for secret in ("DISCORD_BOT_TOKEN", "SUPERVISOR_TOKEN"):
+        os.environ.pop(secret, None)
+    if set(cfg.allowed_user_ids) == set(ALLOWED_FAIL_CLOSED):
+        print(
+            "[voice-bot] エラー: allowed_user_ids に有効なユーザーIDが"
+            "ありません。全員許可にはせず、全員の発話を無視します"
+            " (fail-close)。ID (数値) を確認してください",
+            flush=True,
+        )
+    elif cfg.allowed_user_ids:
+        print(
+            f"[voice-bot] 発話者許可リスト有効 ({len(cfg.allowed_user_ids)}人。"
+            "他Bot・許可外の発話は無視します)",
+            flush=True,
+        )
+    else:
+        print(
+            "[voice-bot] 警告: allowed_user_ids 未設定のため、VCに入れる"
+            "全員 (他Bot除く) の発話を処理します",
+            flush=True,
+        )
+    if cfg.mode not in ("conversation", "hybrid"):
+        print(f"[voice-bot] MODE={cfg.mode} は未対応です (conversation|hybrid)")
+        return 2
+    if cfg.mode == "hybrid" and not cfg.supervisor_token:
+        print(
+            "[voice-bot] 警告: SUPERVISOR_TOKEN が未設定です。"
+            "config.yaml の homeassistant_api: true とアドオン再ビルドを確認してください"
+            " (voice_bridgeへ接続できませんが常駐は続けます)"
+        )
+    missing = []
+    if not cfg.token:
+        missing.append("DISCORD_BOT_TOKEN")
+    if not cfg.voice_channel_id:
+        missing.append("VOICE_CHANNEL_ID")
+    if missing:
+        print(
+            "[voice-bot] 環境変数が未設定です: "
+            + ", ".join(missing)
+            + "\nアドオンの設定タブで入力して再起動してください"
+            " (トークンはチャットに貼らないでください)"
+        )
+        return 2
+    problems = dave_patch.check_patch_prerequisites()
+    if problems:
+        print("[voice-bot] 内部APIチェックに失敗しました。requirements.txt の版で入れてください:")
+        for p in problems:
+            print(f"  - {p}")
+        return 2
+    dave_patch.apply_dave_patch()
+    try:
+        int(cfg.voice_channel_id)
+    except ValueError:
+        print("[voice-bot] チャンネルIDが数値ではありません。設定を確認してください")
+        return 2
+
+    try:
+        return asyncio.run(VoiceBot(cfg).run())
+    except KeyboardInterrupt:
+        print("[voice-bot] 中断しました")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

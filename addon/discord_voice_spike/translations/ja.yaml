@@ -1,0 +1,13 @@
+configuration:
+  bot_token:
+    name: Discord Botトークン
+    description: Discord Developer Portalで発行したBotトークン。宅外に出さないでください。
+  voice_channel_id:
+    name: ボイスチャンネルID
+    description: 参加する対象ボイスチャンネルのID（数字）。
+  allowed_user_ids:
+    name: 発話者許可リスト
+    description: 発話を受け付けるユーザーID（カンマ区切り）。空なら全員許可（警告ログあり）。
+  mode:
+    name: 動作モード
+    description: hybrid（VMワーカー連携）/ conversation（宅内完結）/ spike（検証用）。

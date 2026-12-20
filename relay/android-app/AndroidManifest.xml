@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- バージョンは APK を作るたびに必ず上げること (versionCode と versionName 両方)。
+     初版 v0.1 / versionCode 1。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.voicerelay"
+    android:versionCode="1"
+    android:versionName="0.1">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <application
+        android:label="Discord Voice Relay"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:usesCleartextTraffic="false">
+        <!-- usesCleartextTraffic=false: アプリ発の平文HTTPは使わない
+             (Discord は wss のみ)。APIサーバーの待ち受け自体は平文HTTP
+             なので、LAN / Tailscale 等のプライベート経路でのみ使うこと。
+             この属性はサーバー待ち受けの暗号化にはならない。
+             extractNativeLibs: DAVE用 libdave-jvm.so (arm64-v8a) を
+             インストール時に展開して System.loadLibrary で読むため。 -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service
+            android:name=".RelayService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
+</manifest>

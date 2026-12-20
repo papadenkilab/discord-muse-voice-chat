@@ -1,0 +1,54 @@
+name: Discord Voice Spike
+version: "0.1"
+slug: discord_voice_spike
+url: https://github.com/papadenkilab/discord-muse-voice-chat
+description: Discordボイス常駐（聞く→文字起こし→返答読み上げ、宅内STT/TTS）と参加・再生・録音スパイク
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: manual
+init: false
+homeassistant_api: true
+map:
+  - share:rw
+options:
+  bot_token: ""
+  voice_channel_id: ""
+  allowed_user_ids: ""
+  mode: hybrid
+  stt_engine: sensevoice
+  whisper_model: small
+  tts_engine: irodori
+  tts_voice: ja-JP-NanamiNeural
+  irodori_model: irodori-tts-v5-mf
+  irodori_voice_file: ""
+  irodori_threads: 0
+  irodori_precision: f32
+  reply_echo_transcript: false
+  debug_log_content: false
+  barge_in_enabled: true
+  vad_engine: silero
+  vad_silence_seconds: 0
+  record_seconds: 15
+  cleanup_unused_models: true
+schema:
+  bot_token: password
+  voice_channel_id: str
+  allowed_user_ids: str?
+  mode: list(conversation|hybrid|spike)
+  stt_engine: list(sensevoice|whisper)
+  whisper_model: list(tiny|base|small|medium)
+  tts_engine: list(irodori|edge)
+  tts_voice: str
+  irodori_model: list(irodori-tts-v5-mf|irodori-tts-v5|irodori-tts-v5-pdd4|irodori-tts-v5-pdd2)
+  irodori_voice_file: str?
+  irodori_threads: int(0,16)
+  irodori_precision: list(f32|int8|bf16)
+  reply_echo_transcript: bool
+  debug_log_content: bool
+  barge_in_enabled: bool
+  vad_engine: list(silero|energy)
+  vad_silence_seconds: float(0,1)
+  record_seconds: int(5,120)
+  cleanup_unused_models: bool

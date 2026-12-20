@@ -1,0 +1,1 @@
+{"config": {"step": {"user": {"title": "Voice Bridge", "description": "Enable the audio hand-off API. There are no settings."}}, "abort": {"single_instance_allowed": "Already configured."}}}

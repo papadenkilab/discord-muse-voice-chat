@@ -1,0 +1,13 @@
+configuration:
+  bot_token:
+    name: Discord bot token
+    description: Bot token from the Discord Developer Portal. Keep it on this device only.
+  voice_channel_id:
+    name: Voice channel ID
+    description: Numeric ID of the voice channel to join.
+  allowed_user_ids:
+    name: Allowed speaker IDs
+    description: Comma-separated user IDs allowed to speak. Empty allows everyone (with a warning log).
+  mode:
+    name: Mode
+    description: hybrid (VM worker), conversation (on-device), or spike (testing).

@@ -1,0 +1,5 @@
+# 任意: Silero VAD 用。入れない場合はエネルギーVADで動作する。
+# Windows x64 / Linux x64・arm64 には wheel があるが、Android (Termux)
+# 向け wheel は無いため Termux では入れないこと (自動でエネルギーVAD)。
+-r requirements.txt
+sherpa-onnx==2.0.4

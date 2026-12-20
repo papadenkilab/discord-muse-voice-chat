@@ -1,0 +1,80 @@
+discord-voice-github
+====================
+
+Copyright 2026 papadenkilab
+
+This project is licensed under the Apache License, Version 2.0.
+See the LICENSE file in the repository root for the full text.
+Third-party components bundled in or fetched by this project are
+listed below; they remain under their respective licenses.
+
+Silero VAD model (addon/discord_voice_spike/silero_vad.onnx,
+relay/relay/silero_vad.onnx)
+------------------------------------------------------------
+Work: Silero VAD, by the Silero Team.
+Obtained from: sherpa-onnx official releases (asr-models),
+  https://github.com/k2-fsa/sherpa-onnx/releases
+Upstream project: https://github.com/snakers4/silero-vad
+License: MIT License (see the upstream repository's LICENSE).
+
+MIT License (Silero VAD)
+------------------------
+
+Copyright (c) 2020-present Silero Team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+libdave-jvm (relay/android-app/src/moe/kyokobot/libdave/,
+relay/android-app/libs/arm64-v8a/libdave-jvm.so)
+------------------------------------------------------------
+Work: libdave-jvm.
+Source: https://github.com/KyokoBot/libdave-jvm
+License: Apache License 2.0 (Apache-2.0); the license text is
+  included at relay/android-app/LICENSE-libdave-jvm.txt.
+Copyright holder and year: unknown (not stated here; not inferred).
+Native library: relay/android-app/libs/arm64-v8a/libdave-jvm.so
+  comes from the Maven artifact
+  moe.kyokobot.libdave:natives-linux-bionic-aarch64:678fd7b69.
+Java sources: the Java code under moe.kyokobot is a vendoring of
+  the upstream api/impl-jni modules; the only difference is the
+  native library loader.
+Unverified: the licenses of the official libdave itself and of
+  statically linked components in the .so have not been confirmed.
+
+Components fetched at runtime (not bundled)
+-------------------------------------------
+
+The following are downloaded by the user (or by setup scripts on the
+user's machine) and are not redistributed in this repository. Their
+licenses apply to those components; check the upstream terms before
+use, especially for commercial use.
+
+- chibi-tts / chibi-yomi models and chibi-runtime (Apache-2.0;
+  models distributed via Hugging Face - see upstream for the
+  exact terms)
+- SenseVoice model (FunASR Model License; not a standard OSS
+  license - read the model card terms):
+  https://huggingface.co/FunAudioLLM/SenseVoiceSmall
+- Irodori-TTS and irodori-cpu (MIT):
+  https://github.com/nyosegawa/irodori-cpu
+- Python dependencies installed from PyPI (discord.py, davey,
+  discord-ext-voice-recv, PyNaCl, sherpa-onnx, faster-whisper,
+  and the optional edge-tts which is GPL-3.0): each under its own
+  license as published on PyPI / upstream.
+- ffmpeg, if the user installs it: LGPL/GPL depending on build.

@@ -1,0 +1,4 @@
+# 文字起こし: SenseVoice が既定、faster-whisper は代替
+sherpa-onnx==2.0.4
+faster-whisper==1.2.1
+edge-tts==7.4.2
