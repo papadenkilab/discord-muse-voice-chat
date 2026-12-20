@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 import uuid
 import wave
 import io
@@ -291,7 +292,11 @@ def make_ffmpeg_pcm_audio(path, factory=None, popen=None):
         if _ffmpeg_source_class is None:
             import discord
 
-            class FfmpegPcmAudio(discord.AudioSource, FfmpegPcmReader):
+            # MRO注意: discord.AudioSource を先に置くと、その
+            # read()/is_opus()/cleanup() (NotImplementedError) が
+            # FfmpegPcmReader の実装を隠して再生が即エラーになる。
+            # 実装側を先に置くこと。
+            class FfmpegPcmAudio(FfmpegPcmReader, discord.AudioSource):
                 def __init__(self, source_path, popen=None):
                     FfmpegPcmReader.__init__(
                         self, source_path, popen=popen)
@@ -1049,7 +1054,14 @@ class VoiceBot:
                 except Exception:  # noqa: BLE001
                     pass
             if play_error:
-                print(f"[voice-bot] 再生エラー: {play_error[0]!r}", flush=True)
+                # reprだけでは原因が分からなかった (NotImplementedError
+                # の発生箇所が追えなかった) ためトレースバックを出す。
+                # 音声・発話内容は含まない。
+                print(
+                    "[voice-bot] 再生エラー:\n"
+                    + "".join(traceback.format_exception(play_error[0])),
+                    flush=True,
+                )
         finally:
             barged = self._barge_triggered
             self.playing = False
@@ -1408,7 +1420,8 @@ class VoiceBot:
                         await fatal_channel_type(channel)
                         return
                     bot.vc = await channel.connect(
-                        cls=voice_recv.VoiceRecvClient, self_deaf=False
+                        cls=voice_recv.VoiceRecvClient, self_deaf=False,
+                        reconnect=False
                     )
                     try:
                         bot.vc.listen(make_sink())
@@ -1528,7 +1541,8 @@ class VoiceBot:
                             )
                             await leave_hybrid(post_left=True)
                         bot.vc = await channel.connect(
-                            cls=voice_recv.VoiceRecvClient, self_deaf=False
+                            cls=voice_recv.VoiceRecvClient, self_deaf=False,
+                            reconnect=False
                         )
                         try:
                             bot.vc.listen(make_sink())

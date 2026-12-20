@@ -1058,8 +1058,11 @@ class VoiceBot:
                             print("[relay] VCから切断されました。再参加します",
                                   flush=True)
                             await leave(post_left=True)
+                        # 再接続は supervisor が一元管理する
+                        # (ライブラリ自動再接続と競合させない)
                         vc = await channel.connect(
-                            cls=voice_recv.VoiceRecvClient, self_deaf=False)
+                            cls=voice_recv.VoiceRecvClient, self_deaf=False,
+                            reconnect=False)
                         if bot._closing:
                             # 終了処理と競合して接続してしまった分を畳む
                             try:

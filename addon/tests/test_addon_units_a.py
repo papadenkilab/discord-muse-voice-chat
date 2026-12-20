@@ -886,3 +886,72 @@ def test_encode_utterance_opus_fallback():
     assert env["UTTERANCE_FORMAT"] == "wav"
     env = run_addon.options_to_env({})
     assert env["UTTERANCE_FORMAT"] == "auto"
+
+
+def test_ffmpeg_pcm_audio_mro_read_is_opus_cleanup():
+    """discord.AudioSource の NotImplementedError に隠れないこと。
+
+    実機で返答再生が毎回 NotImplementedError になった回帰テスト。
+    factory 経路ではなく本番のクラス生成経路を通す。
+    """
+    import io
+    import types
+
+    class FakeAudioSource:
+        def read(self):
+            raise NotImplementedError
+
+        def is_opus(self):
+            raise NotImplementedError
+
+        def cleanup(self):
+            raise NotImplementedError
+
+    class FakeProc:
+        def __init__(self, cmd, stdout=None, stderr=None, env=None):
+            self.stdout = io.BytesIO(
+                b"\x01\x00" * (voice_bot.PCM_FRAME_BYTES // 2))
+            self._poll = None
+
+        def poll(self):
+            return self._poll
+
+        def terminate(self):
+            self._poll = -15
+
+        def wait(self, timeout=None):
+            return self._poll
+
+    fake_discord = types.SimpleNamespace(AudioSource=FakeAudioSource)
+    saved_module = sys.modules.get("discord")
+    saved_class = voice_bot._ffmpeg_source_class
+    sys.modules["discord"] = fake_discord
+    voice_bot._ffmpeg_source_class = None
+    try:
+        # ffmpeg_bin は which 解決を避けるため popen 経由で差し替える
+        orig_which = voice_bot.shutil.which
+        voice_bot.shutil.which = lambda *a, **k: "/usr/bin/ffmpeg"
+        try:
+            source = voice_bot.make_ffmpeg_pcm_audio(
+                "/tmp/x.opus", popen=FakeProc)
+        finally:
+            voice_bot.shutil.which = orig_which
+        assert isinstance(source, FakeAudioSource)
+        assert source.is_opus() is False
+        assert len(source.read()) == voice_bot.PCM_FRAME_BYTES
+        source.cleanup()
+        source.cleanup()
+    finally:
+        voice_bot._ffmpeg_source_class = saved_class
+        if saved_module is None:
+            sys.modules.pop("discord", None)
+        else:
+            sys.modules["discord"] = saved_module
+
+
+def test_voice_connect_reconnect_single_owner():
+    """再接続は supervisor が一元管理する (ライブラリ自動再接続と競合させない)。"""
+    import inspect
+
+    src = inspect.getsource(voice_bot)
+    assert src.count("reconnect=False") == 2  # supervise / supervise_hybrid
