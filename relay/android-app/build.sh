@@ -7,7 +7,7 @@
 #
 # バージョンは APK を作るたびに必ず上げること:
 #   AndroidManifest.xml の versionCode と versionName を両方更新してから実行。
-#   成果物は dist/discord-voice-relay-v<versionName>.apk になる。
+#   成果物は dist/discord-muse-voice-v<versionName>.apk になる。
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -19,8 +19,8 @@ fi
 command -v javac >/dev/null 2>&1 || { echo "javac が見つかりません (JDK 17 を PATH か JAVA_HOME に設定してください)"; exit 1; }
 
 # Android SDK: ANDROID_HOME / ANDROID_SDK_ROOT → ローカルへダウンロード
-PLATFORM="android-34"
-BUILD_TOOLS="34.0.0"
+PLATFORM="${ANDROID_PLATFORM:-android-34}"
+BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-34.0.0}"
 SDK_ENV="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 if [ -n "$SDK_ENV" ] && [ -f "$SDK_ENV/platforms/$PLATFORM/android.jar" ]; then
   SDK_DIR="$SDK_ENV"
@@ -70,7 +70,7 @@ echo "SDK: $SDK_DIR"
 VERSION_NAME="$(grep -o 'android:versionName="[^"]*"' AndroidManifest.xml | head -1 | cut -d'"' -f2)"
 VERSION_CODE="$(grep -o 'android:versionCode="[^"]*"' AndroidManifest.xml | head -1 | cut -d'"' -f2)"
 echo "バージョン: v$VERSION_NAME (versionCode $VERSION_CODE)"
-OUT_APK="dist/discord-voice-relay-v$VERSION_NAME.apk"
+OUT_APK="dist/discord-muse-voice-v$VERSION_NAME.apk"
 
 BT="$SDK_DIR/build-tools/$BUILD_TOOLS"
 ANDROID_JAR="$SDK_DIR/platforms/$PLATFORM/android.jar"
@@ -110,16 +110,33 @@ else
 fi
 
 echo "署名..."
+# リリース署名: 環境変数 RELEASE_KEYSTORE / RELEASE_KEYSTORE_PASSWORD /
+# RELEASE_KEY_ALIAS / RELEASE_KEY_PASSWORD を全て設定するとリリース鍵で署名する。
+# 未設定の場合はデバッグ鍵（配布用ではない）で署名する。
 # 署名鍵はビルドごとに作り直さない（更新インストールできるように保持する。
-# debug.keystore を消すと既存インストールへの上書き更新ができなくなる）
-KEYSTORE="$PWD/debug.keystore"
-if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android \
-    -alias debug -keyalg RSA -keysize 2048 -validity 3650 \
-    -dname "CN=Discord Voice Relay Debug" > /dev/null 2>&1
-fi
+# 鍵を失うと既存インストールへの上書き更新ができなくなる）
 "$BT/zipalign" -f 4 "$BUILD/app-unsigned.apk" "$BUILD/app-aligned.apk"
-"$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --out "$OUT_APK" "$BUILD/app-aligned.apk"
+if [ -n "${RELEASE_KEYSTORE:-}" ]; then
+  : "${RELEASE_KEYSTORE_PASSWORD:?RELEASE_KEYSTORE_PASSWORD が未設定です}"
+  : "${RELEASE_KEY_ALIAS:?RELEASE_KEY_ALIAS が未設定です}"
+  : "${RELEASE_KEY_PASSWORD:?RELEASE_KEY_PASSWORD が未設定です}"
+  [ -f "$RELEASE_KEYSTORE" ] || { echo "リリース鍵が見つかりません: $RELEASE_KEYSTORE"; exit 1; }
+  echo "リリース署名で署名します (alias: $RELEASE_KEY_ALIAS)"
+  "$BT/apksigner" sign --ks "$RELEASE_KEYSTORE" \
+    --ks-pass "pass:$RELEASE_KEYSTORE_PASSWORD" \
+    --ks-key-alias "$RELEASE_KEY_ALIAS" \
+    --key-pass "pass:$RELEASE_KEY_PASSWORD" \
+    --out "$OUT_APK" "$BUILD/app-aligned.apk"
+else
+  echo "警告: RELEASE_KEYSTORE 未設定のためデバッグ署名でビルドします (配布用ではありません)"
+  KEYSTORE="$PWD/debug.keystore"
+  if [ ! -f "$KEYSTORE" ]; then
+    keytool -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android \
+      -alias debug -keyalg RSA -keysize 2048 -validity 3650 \
+      -dname "CN=Discord Muse Voice Debug" > /dev/null 2>&1
+  fi
+  "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
+    --out "$OUT_APK" "$BUILD/app-aligned.apk"
+fi
 "$BT/apksigner" verify "$OUT_APK"
 echo "完了: $OUT_APK"

@@ -11,8 +11,8 @@ Android端末単体で Discord ボイスチャンネルに参加し、発話・�
 実機でのインストール・Keystore移行・VC参加・DAVE復号・発話登録・
 返答再生・入退室検知は未確認。
 
-成果物: `dist/discord-voice-relay-v0.1.apk`
-(debug署名、minSdk 26 / targetSdk 34)
+成果物: `dist/discord-muse-voice-v0.1.apk`
+(リリース署名、minSdk 26 / targetSdk 34)
 
 ## v0.1（初版）
 
@@ -259,7 +259,8 @@ Android端末単体で Discord ボイスチャンネルに参加し、発話・�
   ファイルは孤児として削除される。
 - targetSdk 34。Android 15 (API 35) 以降では dataSync FGS に
   6時間/日の上限があるため、targetSdk を上げる際は要再検討。
-- パッケージ名 `io.github.papadenkilab.discordmusevoice`、debug署名。
+- パッケージ名 `io.github.papadenkilab.discordmusevoice`。配布APKはリリース署名
+  (`build.sh` の RELEASE_KEYSTORE 等の環境変数で指定。未設定時はデバッグ署名)。
 - XChaCha20-Poly1305 の Poly1305 は BigInteger 実装で定数時間ではない。
 - Voice Gateway READY の UDP送信先は公開IPのみ許可する。正規の
   Discord ボイスサーバーは公開IP前提で、loopback / LAN 内に立てた
@@ -273,7 +274,7 @@ Android端末単体で Discord ボイスチャンネルに参加し、発話・�
 
 ## 使い方
 
-1. `dist/discord-voice-relay-v0.1.apk` を端末へ入れる
+1. `dist/discord-muse-voice-v0.1.apk` を端末へ入れる
    (`adb install -r` 等)。旧版からの上書き更新可 (同じdebug鍵)。
 2. アプリで Botトークン / 対象VC ID / bridge_token (16文字以上、
    生成ボタンあり) / ポート / 待ち受けアドレスを設定して保存する。
@@ -328,7 +329,7 @@ joined イベントの payload には `names` と `user_ids` が入る
   (platform/build-tools は sdkmanager が公式チェックサムで検証)。
 - **バージョンは APK を作るたびに必ず上げる。**
   `AndroidManifest.xml` の `versionCode` と `versionName` を両方更新してから
-  実行する。成果物は `dist/discord-voice-relay-v<versionName>.apk`。
+  実行する。成果物は `dist/discord-muse-voice-v<versionName>.apk`。
   画面表示バージョンも実バージョンに追随する。
 - `debug.keystore` は更新インストールのため保持する (消すと上書き更新不可)。
 
