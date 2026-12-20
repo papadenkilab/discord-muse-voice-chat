@@ -40,8 +40,8 @@ Discordのボイスチャンネルで、AIアシスタントと音声で会話�
 
 | ディレクトリ | 内容 | バージョン |
 |---|---|---|
-| `addon/` | Home Assistantアドオン（耳と口）。`discord_voice_spike/` をHAのローカルアドオンとして配置 | v0.1 |
-| `custom_components/` | Home Assistant統合 `voice_bridge`（発話・返答・イベントの受け渡しAPI、HACS対応） | v0.1 |
+| `addon/` | Home Assistantアドオン（耳と口）。`discord_voice_spike/` をHAのローカルアドオンとして配置 | v0.1.1（発話opus圧縮） |
+| `custom_components/` | Home Assistant統合 `voice_bridge`（発話・返答・イベントの受け渡しAPI、HACS対応） | v0.1.1（opus発話対応） |
 | `vm-worker/` | 頭脳側ワーカー（文字起こし・返答キュー・音声合成） | v0.1 |
 | `relay/` | Home Assistantなしで動く中継アプリ（Windows / Linux / Termux） | Python版 v0.1 |
 | `relay/android-app/` | Android単体で動く中継アプリ（リリースにAPKあり） | v0.1.2（実機で通し確認済み。発話opus圧縮もPixel 8aで確認済み） |
