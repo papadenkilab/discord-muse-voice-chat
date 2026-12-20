@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.10
+
+- `stt_location: ha` のtranscript送信がHTTP 400で拒否される問題を修正: aiohttpのFormDataはファイルpartが無いと `application/x-www-form-urlencoded` になり、統合のmultipart必須チェックに弾かれていた。MultipartWriterで明示的にmultipart/form-dataを組み立てるようにした。あわせてHTTPエラー時に統合のエラー理由（静的メッセージのみ）をログへ出すようにした。統合0.1.4ではurlencodedのtext配送も受け付ける（旧アドオン互換）
+
 ## 0.1.9
 
 - アドオン側Haas-ja-v1.5をONNX Runtime方式へ置き換えた: 非公式ONNX変換 `basyauma-tech/Haas-ja-v1.5-onnx` int8（リビジョン固定・全ファイルSHA256検証、合計約628MBを初回に `/data` へダウンロード）と推論パッケージ `haas-ja-local[onnx]`（コミット固定、Apache-2.0）を使う。`haas_mode: intended`（既定、フィラー除去）は `decoder_joint_intended.onnx` への差し替えで実現する。ONNX Runtime公式wheelは実行時にCPU機能を判定するため、AVX2のないPentium J4205でも公式配布のまま動き、実測はint8 intendedでRTF 0.62〜0.82（threads=4、メモリ約1.5GB）でした。aarch64でも使えます。0.1.8のspeech.cpp SSE4.2ソースビルド併載は廃止し、イメージ再ビルドも速くなります。`haas_threads`（既定0=自動で最大4）を追加。`haas_quant` はアドオン側では使われなくなりました（既存設定は無視されます。ワーカー側Haasでは従来どおり有効）。旧GGUFキャッシュは自動削除の対象です。読み込み時にウォームアップ推論を1回行います。**イメージ再ビルドが必要です**

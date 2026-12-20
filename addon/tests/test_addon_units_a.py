@@ -864,6 +864,46 @@ def test_voice_bridge_sends_idempotency_key():
     assert sent[-1][2]["Idempotency-Key"] == "utt-key-1"
 
 
+def test_post_transcript_sends_multipart():
+    # ファイルpartなしFormDataはurlencodedになり統合に400で弾かれる
+    # 回帰テスト: transcript送信はmultipart/form-dataでなければならない
+    import voice_bridge
+    try:
+        import aiohttp  # noqa: F401
+    except ImportError:
+        return
+    sent = []
+    class FakeContent:
+        def __init__(self):
+            self._sent = False
+        async def read(self, _n):
+            if self._sent:
+                return b""
+            self._sent = True
+            return b'{"id": "7"}'
+    class FakeResp:
+        status = 200
+        content = FakeContent()
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *exc):
+            return False
+    class FakeSession:
+        def request(self, method, url, headers=None, **kwargs):
+            sent.append((method, url, headers, kwargs))
+            return FakeResp()
+    client = voice_bridge.VoiceBridgeClient(
+        base_url="http://example.invalid/api", token="t",
+        session=FakeSession())
+    uid = asyncio.run(client.post_transcript(
+        "alice", 1.5, "こんにちは", client_id="tr-key-1",
+        user_id=42, stt_engine="haas-int8-intended"))
+    assert uid == "7"
+    data = sent[-1][3]["data"]
+    ctype = data.headers.get("Content-Type", "")
+    assert ctype.startswith("multipart/form-data"), ctype
+
+
 def test_encode_utterance_opus_fallback():
     import io
     import shutil

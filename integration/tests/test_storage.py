@@ -776,7 +776,7 @@ def test_manifest_no_placeholder_documentation():
     assert manifest["documentation"] == \
         "https://github.com/papadenkilab/discord-muse-voice-chat"
     assert manifest["iot_class"] == "local_push"
-    assert manifest["version"] == "0.1.3"
+    assert manifest["version"] == "0.1.4"
 
 
 def test_opus_utterance_round_trip(tmp_path):

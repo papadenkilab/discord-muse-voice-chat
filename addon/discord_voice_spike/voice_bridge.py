@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import os
 import urllib.parse
 import uuid
@@ -154,10 +155,23 @@ class VoiceBridgeClient:
                 method, f"{self.base_url}{path}", headers=headers, **kwargs
             ) as resp:
                 if resp.status >= 400:
-                    # 応答本文はログへ流さない (話者名等を反響する
-                    # サーバー実装でも漏れないようステータスのみ)
+                    # エラー理由は統合の静的メッセージだけを拾う。
+                    # 本文全体はログへ流さない (話者名・文字起こし等を
+                    # 反響するサーバー実装でも漏れないよう、英数字と
+                    # 基本記号だけの短い error 値に限る)
+                    detail = ""
+                    try:
+                        raw = await self._read_body_capped(
+                            resp, 4096, f"{method} {path}")
+                        err = json.loads(raw).get("error", "")
+                        if isinstance(err, str) and re.fullmatch(
+                                r"[A-Za-z0-9][A-Za-z0-9 _.:;/()\-]{0,119}",
+                                err):
+                            detail = f" ({err})"
+                    except Exception:  # noqa: BLE001
+                        detail = ""
                     raise VoiceBridgeError(
-                        f"{method} {path} が HTTP {resp.status}",
+                        f"{method} {path} が HTTP {resp.status}{detail}",
                         status=resp.status,
                     )
                 if resp.status == 204:
@@ -219,18 +233,28 @@ class VoiceBridgeClient:
         """文字起こし済み発話 (text) を送信し、IDを返す。"""
         import aiohttp
 
-        form = aiohttp.FormData()
-        form.add_field("delivery", "text")
-        form.add_field("text", text)
-        form.add_field("name", name)
-        if user_id is not None and str(user_id).strip():
-            form.add_field("user_id", str(user_id).strip()[:100])
-        form.add_field("seconds", f"{seconds:.3f}")
-        if stt_engine:
-            form.add_field("stt_engine", stt_engine[:100])
+        # aiohttp FormData はファイル part が無いと
+        # application/x-www-form-urlencoded になってしまい、統合の
+        # multipart 必須チェックで400になる。MultipartWriter で
+        # 明示的に multipart/form-data を組み立てる
         key = client_id or uuid.uuid4().hex
-        form.add_field("client_id", key)
-        form.add_field("idempotency_key", key)
+        fields = [
+            ("delivery", "text"),
+            ("text", text),
+            ("name", name),
+        ]
+        if user_id is not None and str(user_id).strip():
+            fields.append(("user_id", str(user_id).strip()[:100]))
+        fields.append(("seconds", f"{seconds:.3f}"))
+        if stt_engine:
+            fields.append(("stt_engine", stt_engine[:100]))
+        fields.append(("client_id", key))
+        fields.append(("idempotency_key", key))
+        form = aiohttp.MultipartWriter("form-data")
+        for field_name, value in fields:
+            part = form.append(value)
+            part.set_content_disposition(
+                "form-data", name=field_name)
         data = await self._request_json(
             "POST", "/voice_bridge/utterance", data=form,
             headers={"Idempotency-Key": key},

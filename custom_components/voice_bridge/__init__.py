@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import json
 import logging
+from urllib.parse import parse_qsl
 
 from aiohttp import web
 
@@ -175,6 +176,30 @@ async def _read_multipart(
     The whole request is capped at MAX_UPLOAD_BYTES while streaming,
     so extra/oversized parts cannot add up past the file limit.
     """
+    if (request.content_type or "").startswith(
+            "application/x-www-form-urlencoded"):
+        # ファイルなし FormData (aiohttp) は urlencoded になる。
+        # text配送の旧クライアント互換として fields だけ受け付ける
+        # (音声ファイルは従来どおり multipart 必須)
+        if (
+            request.content_length is not None
+            and request.content_length > MAX_UPLOAD_BYTES
+        ):
+            raise StorageError("upload too large")
+        raw = await request.content.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw) > MAX_UPLOAD_BYTES:
+            raise StorageError("upload too large")
+        pairs = parse_qsl(
+            raw.decode("utf-8", errors="replace"),
+            keep_blank_values=True)
+        if len(pairs) > _MAX_FIELDS:
+            raise StorageError("too many form fields")
+        fields = {}
+        for name, value in pairs:
+            if len(value.encode("utf-8")) > _MAX_FIELD_BYTES:
+                raise StorageError("form field too large")
+            fields[name] = value[:2000]
+        return b"", fields, None
     if not (request.content_type or "").startswith("multipart/"):
         raise StorageError("expected multipart/form-data")
     if (
