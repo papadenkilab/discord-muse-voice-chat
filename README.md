@@ -40,7 +40,7 @@ Discordのボイスチャンネルで、AIアシスタントと音声で会話�
 
 | ディレクトリ | 内容 | バージョン |
 |---|---|---|
-| `addon/` | Home Assistantアドオン（耳と口）。`discord_voice_spike/` をHAのローカルアドオンとして配置 | v0.1.2（再生・再接続修正） |
+| `addon/` | Home Assistantアドオン（耳と口）。`discord_voice_spike/` をHAのローカルアドオンとして配置 | v0.1.3（UDP keepalive・挨拶ループ対策） |
 | `custom_components/` | Home Assistant統合 `voice_bridge`（発話・返答・イベントの受け渡しAPI、HACS対応） | v0.1.1（opus発話対応） |
 | `vm-worker/` | 頭脳側ワーカー（文字起こし・返答キュー・音声合成） | v0.1 |
 | `relay/` | Home Assistantなしで動く中継アプリ（Windows / Linux / Termux） | Python版 v0.1 |
@@ -50,7 +50,7 @@ Discordのボイスチャンネルで、AIアシスタントと音声で会話�
 
 Android中継アプリはPixel 8a＋Tailscale経由で、VC参加・挨拶・復唱・Muse返答まで通しで確認済みです（2026-12-20）。v0.1.2の発話opus圧縮も同端末で受信・文字起こしまで確認済みです（ワーカー側のAOPUSHDR正規化が必要でした。下記「運用ノウハウ」参照）。Python版中継アプリの実Discord接続の通し確認は未検証です。詳細と未検証点は各READMEを参照してください。
 
-発話音声はopus 24kbpsに圧縮して登録します（16kHzモノラルwavの約1/10、実測3.6〜13KB。ただしTailscale経由ではダウンロード時間は0.9〜1.2秒のままで、往復遅延が支配的でした。圧縮は転送量削減として有効で、速度の主因は返答担当の起床待ちです）。Android版はMediaCodec、Python版中継とHAアドオンはffmpeg（あれば）で圧縮し、失敗時はwavへフォールバックします。ワーカーはopus/wav両対応で、旧wav送信もそのまま動きます。Python版中継・HAアドオンは設定 `utterance_format`（auto/opus/wav、既定auto）で切り替えられます。
+発話音声はopus 24kbpsに圧縮して登録します（16kHzモノラルwavの約1/10、実測3.6〜13KB。ただしTailscale経由ではダウンロード時間は0.9〜1.2秒のままで、往復遅延が支配的でした。圧縮は転送量削減として有効で、速度の主因は返答担当の起床待ちです）。Android版はMediaCodec、Python版中継とHAアドオンはffmpeg（あれば）で圧縮し、失敗時はwavへフォールバックします。ワーカーはopus/wav両対応で、旧wav送信もそのまま動きます。Python版中継・HAアドオンは設定 `utterance_format`（auto/opus/wav、既定auto）で切り替えられます。HA方式でopus発話を使うには統合 `voice_bridge` 0.1.1以上が必要です（更新順序は統合→アドオン。旧統合ではアドオン0.1.3以降がHTTP 400を検知してwavへフォールバックします）。
 
 ## セットアップ概要
 

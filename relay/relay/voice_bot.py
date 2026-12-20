@@ -37,6 +37,7 @@ from . import dave_patch
 from .audio_decode import AudioDecodeError, decode_reply_to_pcm
 from .config import RelayConfig
 from .local_bridge import LocalBridge
+from .storage import StorageError
 from .vad import BYTES_PER_SECOND, BargeInDetector, UtteranceSegmenter
 
 log = logging.getLogger("voice-relay")
@@ -204,6 +205,8 @@ class VoiceBot:
         # leave の直列化 (supervise と終了処理の競合で left 二重送信・
         # 二重 disconnect・終了直後の再参加を起こさない)
         self._leave_lock = asyncio.Lock()
+        # opus発話がストアに拒否されたら以後はwavで登録する
+        self._opus_utterance_rejected = False
 
     # -- 入退室判定・発話者許可 (純粋関数) --
     @staticmethod
@@ -484,10 +487,11 @@ class VoiceBot:
                 log.exception("発話確定ポーリングでエラー")
 
     @staticmethod
-    async def _with_retry(label: str, factory):
+    async def _with_retry(label: str, factory, retryable=None):
         """一時的な失敗 (IO等) を指数バックオフで再試行する。
 
         factory は awaitable を返す callable。最終失敗は例外を上げる。
+        retryable(例外) が False の失敗 (形式拒否等) は即座に上げる。
         """
         delay = 0.5
         for attempt in range(1, RETRY_ATTEMPTS + 1):
@@ -496,7 +500,8 @@ class VoiceBot:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
-                if attempt >= RETRY_ATTEMPTS:
+                if attempt >= RETRY_ATTEMPTS or (
+                        retryable is not None and not retryable(e)):
                     raise
                 print(f"[relay] {label}に失敗 ({e!r})。"
                       f"{delay:.1f}秒後に再試行します "
@@ -505,6 +510,56 @@ class VoiceBot:
                 delay = min(delay * 2, 8.0)
 
     # -- 発話の登録 --
+    async def register_utterance(self, name: str, seconds: float,
+                                 pcm: bytes, uid) -> None:
+        """発話をopus (可能なら) で登録し、拒否されたらwavで送り直す。
+
+        中継版は同一プロセスのストアへ直接登録するため旧統合のような
+        版ずれは起きないが、opus生成物が形式検証で弾かれた場合に
+        発話を失わないよう、HAアドオン版と同じフォールバックを持つ。
+        wav再送の client_id は新規にする (冪等キーで弾かれないため)。
+        """
+        wav = self.pcm_to_wav(pcm)
+        audio, filename = wav, "utterance.wav"
+        if self.cfg.utterance_format in ("auto", "opus") \
+                and not self._opus_utterance_rejected:
+            opus = await asyncio.to_thread(encode_utterance_opus, wav)
+            if opus is not None:
+                audio, filename = opus, "utterance.opus"
+            elif self.cfg.utterance_format == "opus":
+                print("[relay] opus圧縮できないためwavで"
+                      "登録します (ffmpeg確認)", flush=True)
+        client_id = uuid.uuid4().hex
+        try:
+            utterance_id = await self._with_retry(
+                "発話登録",
+                lambda: self.bridge.post_utterance(
+                    name, seconds, audio, client_id=client_id,
+                    user_id=str(uid), filename=filename),
+                retryable=lambda e: not (
+                    filename.endswith(".opus")
+                    and isinstance(e, StorageError)))
+        except StorageError:
+            if not filename.endswith(".opus"):
+                raise
+            self._opus_utterance_rejected = True
+            print("[relay] opus発話が拒否されました。wavで再送し、"
+                  "以後もwavで登録します", flush=True)
+            audio, filename = wav, "utterance.wav"
+            client_id = uuid.uuid4().hex
+            utterance_id = await self._with_retry(
+                "発話登録 (wavフォールバック)",
+                lambda: self.bridge.post_utterance(
+                    name, seconds, audio, client_id=client_id,
+                    user_id=str(uid), filename=filename))
+            print(f"[relay] 発話を登録しました (id={utterance_id}, "
+                  f"wav {len(audio) / 1024:.1f}KB, "
+                  "opus拒否のためフォールバック)", flush=True)
+            return
+        print(f"[relay] 発話を登録しました (id={utterance_id}, "
+              f"{filename.rsplit('.', 1)[-1]} "
+              f"{len(audio) / 1024:.1f}KB)", flush=True)
+
     async def process_loop(self) -> None:
         while True:
             uid, pcm, _ended_at, name = await self.queue.get()
@@ -513,25 +568,7 @@ class VoiceBot:
                 # 話者名・ユーザーIDはログに出さない (ストアへだけ渡す)
                 print(f"[relay] {seconds:.1f}秒の発話を登録します",
                       flush=True)
-                wav = self.pcm_to_wav(pcm)
-                audio, filename = wav, "utterance.wav"
-                if self.cfg.utterance_format in ("auto", "opus"):
-                    opus = await asyncio.to_thread(
-                        encode_utterance_opus, wav)
-                    if opus is not None:
-                        audio, filename = opus, "utterance.opus"
-                    elif self.cfg.utterance_format == "opus":
-                        print("[relay] opus圧縮できないためwavで"
-                              "登録します (ffmpeg確認)", flush=True)
-                client_id = uuid.uuid4().hex
-                utterance_id = await self._with_retry(
-                    "発話登録",
-                    lambda: self.bridge.post_utterance(
-                        name, seconds, audio, client_id=client_id,
-                        user_id=str(uid), filename=filename))
-                print(f"[relay] 発話を登録しました (id={utterance_id}, "
-                      f"{filename.rsplit('.', 1)[-1]} "
-                      f"{len(audio) / 1024:.1f}KB)", flush=True)
+                await self.register_utterance(name, seconds, pcm, uid)
             except Exception:  # noqa: BLE001 - 1発話の失敗で落とさない
                 log.exception("発話登録でエラー")
             finally:

@@ -72,7 +72,15 @@ def valid_reply_id(value):
 
 
 class VoiceBridgeError(Exception):
-    """voice_bridge API への接続・応答エラー (トークンは含めない)。"""
+    """voice_bridge API への接続・応答エラー (トークンは含めない)。
+
+    HTTPステータスが分かる場合は status に入れる (呼び出し側が
+    opus発話のHTTP 400拒否を判別してwavへフォールバックするため)。
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class VoiceBridgeClient:
@@ -147,7 +155,8 @@ class VoiceBridgeClient:
                     # 応答本文はログへ流さない (話者名等を反響する
                     # サーバー実装でも漏れないようステータスのみ)
                     raise VoiceBridgeError(
-                        f"{method} {path} が HTTP {resp.status}"
+                        f"{method} {path} が HTTP {resp.status}",
+                        status=resp.status,
                     )
                 if resp.status == 204:
                     return None
@@ -282,7 +291,8 @@ class VoiceBridgeClient:
             ) as resp:
                 if resp.status >= 400:
                     raise VoiceBridgeError(
-                        f"GET {path} が HTTP {resp.status}"
+                        f"GET {path} が HTTP {resp.status}",
+                        status=resp.status,
                     )
                 return await self._read_body_capped(
                     resp, MAX_REPLY_BYTES, f"GET {path}")

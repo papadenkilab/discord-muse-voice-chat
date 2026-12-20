@@ -1519,5 +1519,97 @@ class HardeningTest(unittest.TestCase):
         asyncio.run(run())
 
 
+class KeepaliveAndUtteranceFallbackTest(unittest.TestCase):
+    def test_udp_keepalive_patch_sets_delay_5_seconds(self):
+        # voice-recv 0.5.2a179 は delay=5000 を time.sleep するため
+        # keepalive が1回しか送られない。5秒へ直ることを確認する
+        import types
+
+        from relay import dave_patch
+
+        discord_mod = types.ModuleType("discord")
+        ext_mod = types.ModuleType("discord.ext")
+        vr_mod = types.ModuleType("discord.ext.voice_recv")
+        reader_mod = types.ModuleType("discord.ext.voice_recv.reader")
+        opus_mod = types.ModuleType("discord.ext.voice_recv.opus")
+        rtp_mod = types.ModuleType("discord.ext.voice_recv.rtp")
+
+        class UDPKeepAlive:
+            delay = 5000
+
+        reader_mod.UDPKeepAlive = UDPKeepAlive
+
+        class PacketDecoder:
+            def _decode_packet(self, packet):
+                return packet
+
+        opus_mod.PacketDecoder = PacketDecoder
+        rtp_mod.OPUS_SILENCE = b"\xf8\xff\xfe"
+        vr_mod.reader = reader_mod
+        vr_mod.opus = opus_mod
+        vr_mod.rtp = rtp_mod
+        ext_mod.voice_recv = vr_mod
+        discord_mod.ext = ext_mod
+        davey_mod = types.ModuleType("davey")
+        davey_mod.MediaType = SimpleNamespace(audio=object())
+        fakes = {
+            "discord": discord_mod,
+            "discord.ext": ext_mod,
+            "discord.ext.voice_recv": vr_mod,
+            "discord.ext.voice_recv.reader": reader_mod,
+            "discord.ext.voice_recv.opus": opus_mod,
+            "discord.ext.voice_recv.rtp": rtp_mod,
+            "davey": davey_mod,
+        }
+        saved = {name: sys.modules.get(name) for name in fakes}
+        sys.modules.update(fakes)
+        try:
+            self.assertEqual(dave_patch.check_patch_prerequisites(), [])
+            self.assertEqual(dave_patch.apply_udp_keepalive_patch(), 5)
+            self.assertEqual(UDPKeepAlive.delay, 5)
+            self.assertNotEqual(UDPKeepAlive.delay, 5000)
+            self.assertEqual(dave_patch.apply_udp_keepalive_patch(), 5)
+        finally:
+            for name, module in saved.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+
+    def test_register_utterance_opus_rejected_falls_back_to_wav(self):
+        async def run():
+            cfg = RelayConfig(discord_bot_token="x", voice_channel_id="123",
+                              bridge_token="t" * 16, allowed_user_ids=[])
+            calls = []
+
+            class FakeBridge:
+                async def post_utterance(self, name, seconds, audio,
+                                         client_id=None, user_id=None,
+                                         filename=None):
+                    calls.append((filename, client_id))
+                    if filename.endswith(".opus"):
+                        raise StorageError("not a wav or ogg opus file")
+                    return "7"
+
+            bot = VoiceBot(cfg, bridge=FakeBridge())
+            orig = voice_bot_module.encode_utterance_opus
+            voice_bot_module.encode_utterance_opus = (
+                lambda wav: b"OggS" + b"x" * 32)
+            try:
+                pcm = b"\x00\x00" * 48000
+                await bot.register_utterance("alice", 1.0, pcm, 12345)
+                self.assertEqual([c[0] for c in calls],
+                                 ["utterance.opus", "utterance.wav"])
+                self.assertNotEqual(calls[0][1], calls[1][1])
+                self.assertTrue(bot._opus_utterance_rejected)
+                calls.clear()
+                await bot.register_utterance("alice", 1.0, pcm, 12345)
+                self.assertEqual([c[0] for c in calls], ["utterance.wav"])
+            finally:
+                voice_bot_module.encode_utterance_opus = orig
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()

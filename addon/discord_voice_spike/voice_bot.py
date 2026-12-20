@@ -90,6 +90,166 @@ class BoundedSet:
         return len(self._items)
 
 
+class ReconnectGuard:
+    """切断→再参加の挨拶ループ抑制と短命接続バックオフ (純粋ロジック)。
+
+    音声WSが接続約10秒で切れる事象では、再参加のたびに left→joined を
+    送るとワーカーが挨拶を繰り返す。そのため:
+    - 予期しない切断 (人が残っている) では left を送らずセッションを
+      開いたままにし、再参加でも joined を送り直さない
+      (session_open の間は joined を抑制する)
+    - left 送信後に60秒以内で再参加した場合も joined を抑制する
+      (退出→即再入室での挨拶連発防止。発話が届けばワーカーは
+      再アクティブ化する)
+    - 接続寿命30秒未満の切断が続くと再参加待ちを 5→10→20→40→60秒
+      と伸ばす。60秒以上安定したらリセットする。最初の再参加は
+      5秒と速く、一時的な切断はすぐ回復する
+    - 再参加できない状態が180秒続いたらセッションを諦めて left を
+      送る (ワーカー側が参加中のまま固まらないため)
+    時刻は monotonic 秒を呼び出し側が渡す (単体テスト可能にするため)。
+    """
+
+    JOINED_SUPPRESSION_SECONDS = 60.0
+    SHORT_CONNECTION_SECONDS = 30.0
+    STABLE_CONNECTION_SECONDS = 60.0
+    TRANSIENT_GIVE_UP_SECONDS = 180.0
+    BACKOFF_SECONDS = (5.0, 10.0, 20.0, 40.0, 60.0)
+
+    def __init__(self) -> None:
+        # joined を送った (または抑制した) 直近の参加時刻
+        self.last_joined_at: float | None = None
+        self.connected_at: float | None = None
+        # joined 済み/抑制済みで left 未送信のセッションがあるか
+        self.session_open = False
+        self.short_streak = 0
+        # 切断してから再参加できていない期間の開始時刻
+        self.transient_since: float | None = None
+
+    def note_connected(self, now: float) -> None:
+        self.connected_at = now
+        self.transient_since = None
+
+    def connection_lifetime(self, now: float) -> float | None:
+        if self.connected_at is None:
+            return None
+        return max(0.0, now - self.connected_at)
+
+    def note_stable(self, now: float) -> bool:
+        """60秒以上安定していたら短命ストリークをリセットする。"""
+        lifetime = self.connection_lifetime(now)
+        if lifetime is not None \
+                and lifetime >= self.STABLE_CONNECTION_SECONDS \
+                and self.short_streak:
+            self.short_streak = 0
+            return True
+        return False
+
+    def _delay_for_streak(self) -> float:
+        index = min(max(self.short_streak - 1, 0),
+                    len(self.BACKOFF_SECONDS) - 1)
+        return self.BACKOFF_SECONDS[index]
+
+    def current_delay(self) -> float:
+        return self._delay_for_streak()
+
+    def note_disconnect(self, now: float) -> float:
+        """切断を記録し、再参加まで待つ秒数を返す。"""
+        lifetime = self.connection_lifetime(now)
+        if lifetime is not None \
+                and lifetime >= self.STABLE_CONNECTION_SECONDS:
+            self.short_streak = 0
+            delay = self.BACKOFF_SECONDS[0]
+        elif lifetime is not None \
+                and lifetime >= self.SHORT_CONNECTION_SECONDS:
+            # 短命でも安定でもない: ストリークは維持し、再参加は速く
+            delay = self.BACKOFF_SECONDS[0]
+        else:
+            # 短命接続 (または接続時刻不明) はストリークを伸ばす
+            self.short_streak += 1
+            delay = self._delay_for_streak()
+        self.connected_at = None
+        if self.transient_since is None:
+            self.transient_since = now
+        return delay
+
+    def note_join_failure(self, now: float) -> float:
+        """再参加そのものの失敗を記録し、次回まで待つ秒数を返す。"""
+        self.short_streak += 1
+        if self.session_open and self.transient_since is None:
+            self.transient_since = now
+        return self._delay_for_streak()
+
+    def joined_suppression_reason(self, now: float) -> str | None:
+        """joined を送ってよいか。抑制する場合は理由を返す。"""
+        if self.session_open:
+            return "切断からの再参加のため (left未送信のセッション継続中)"
+        if self.last_joined_at is not None and \
+                now - self.last_joined_at < self.JOINED_SUPPRESSION_SECONDS:
+            return "前回の参加から60秒以内のため"
+        return None
+
+    def should_post_joined(self, now: float) -> bool:
+        return self.joined_suppression_reason(now) is None
+
+    def note_joined_posted(self, now: float) -> None:
+        self.session_open = True
+        self.last_joined_at = now
+
+    def note_joined_suppressed(self, now: float) -> None:
+        # 抑制した参加も「挨拶済みセッション」として扱い、left を
+        # 送るまでは joined を送り直さない (抑制窓のスライド防止も兼ねる)
+        self.session_open = True
+        self.last_joined_at = now
+
+    def note_left_posted(self) -> None:
+        self.session_open = False
+        self.transient_since = None
+        self.connected_at = None
+
+    def transient_expired(self, now: float) -> bool:
+        return self.transient_since is not None and \
+            now - self.transient_since >= self.TRANSIENT_GIVE_UP_SECONDS
+
+
+def voice_diagnostics(vc) -> str:
+    """切断・参加時の診断情報 (ユーザーID等は含めない)。
+
+    音声WSのクローズコードと DAVE セッション状態を、内部APIが
+    取れる範囲で文字列化する。取れない項目は None のまま出す。
+    """
+    close_code = None
+    dave_ready = None
+    dave_protocol = None
+    try:
+        state = getattr(vc, "_connection", None)
+        ws = getattr(state, "ws", None)
+        close_code = getattr(ws, "close_code", None)
+        if close_code is None:
+            close_code = getattr(ws, "_close_code", None)
+        if close_code is None:
+            # DiscordVoiceWebSocket.ws は aiohttp のソケット
+            close_code = getattr(getattr(ws, "ws", None), "close_code", None)
+        if close_code is None:
+            close_code = getattr(state, "_close_code", None)
+        session = getattr(state, "dave_session", None)
+        if session is not None:
+            dave_ready = getattr(session, "ready", None)
+            if dave_ready is None:
+                dave_ready = True  # セッション自体は存在する
+        dave_protocol = getattr(state, "dave_protocol_version", None)
+    except Exception:  # noqa: BLE001 - 診断で常駐を落とさない
+        pass
+    return (f"close_code={close_code} dave_ready={dave_ready} "
+            f"dave_protocol={dave_protocol}")
+
+
+def is_http_status(exc: BaseException, status: int) -> bool:
+    """例外が指定HTTPステータスの拒否か (status属性・本文の両方を見る)。"""
+    if getattr(exc, "status", None) == status:
+        return True
+    return f"HTTP {status}" in str(exc)
+
+
 # 許可リストが「設定あり・全項目不正」のときの fail-close 用番兵。
 # 空集合 (=全員許可) に倒れると、設定ミスで全員許可になる fail-open
 # になるため、実在しないID -1 だけの集合にして全員拒否する
@@ -473,6 +633,11 @@ class VoiceBot:
         # joined 送信済みで left 未送信か (退出処理がキャンセルされた
         # 場合に終了処理側で left を送り直すため)
         self._left_pending = False
+        # 切断→再参加の挨拶ループ抑制・短命接続バックオフ
+        self._reconnect_guard = ReconnectGuard()
+        # opus発話がHTTP 400で拒否されたら、以後はwavで送る
+        # (旧統合対策。統合更新後はアドオン再起動でopusに戻る)
+        self._opus_utterance_rejected = False
 
     # -- hybrid入退室判定 (モック確認できるよう純粋関数に分離) --
     @staticmethod
@@ -904,11 +1069,12 @@ class VoiceBot:
         return ".wav"
 
     @staticmethod
-    async def _with_retry(description: str, factory):
+    async def _with_retry(description: str, factory, retryable=None):
         """factory() を最大 POST_ATTEMPTS 回試す (間隔 1秒→3秒)。
 
         応答だけ失われた場合の二重登録は冪等キー (client_id) で統合側が防ぐ。
-        全て失敗したら最後の例外を上げる。
+        全て失敗したら最後の例外を上げる。retryable(例外) が False の
+        失敗 (形式拒否のHTTP 400等、再送しても直らないもの) は即座に上げる。
         """
         delay = 1.0
         for attempt in range(1, POST_ATTEMPTS + 1):
@@ -917,7 +1083,8 @@ class VoiceBot:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
-                if attempt >= POST_ATTEMPTS:
+                if attempt >= POST_ATTEMPTS or (
+                        retryable is not None and not retryable(e)):
                     raise
                 print(
                     f"[voice-bot] {description}に失敗 ({attempt}/{POST_ATTEMPTS}): {e}。"
@@ -938,7 +1105,8 @@ class VoiceBot:
         audio, filename = wav, "utterance.wav"
         utterance_format = os.environ.get(
             "UTTERANCE_FORMAT", "auto").strip().lower()
-        if utterance_format in ("auto", "opus"):
+        if utterance_format in ("auto", "opus") \
+                and not self._opus_utterance_rejected:
             opus = await asyncio.to_thread(encode_utterance_opus, wav)
             if opus is not None:
                 audio, filename = opus, "utterance.opus"
@@ -947,13 +1115,48 @@ class VoiceBot:
                       flush=True)
         client_id = uuid.uuid4().hex
         try:
-            utterance_id = await self._with_retry(
-                "発話送信",
-                lambda: self.bridge.post_utterance(
-                    name, seconds, audio, client_id=client_id,
-                    user_id=user_id, filename=filename,
-                ),
-            )
+            try:
+                utterance_id = await self._with_retry(
+                    "発話送信",
+                    lambda: self.bridge.post_utterance(
+                        name, seconds, audio, client_id=client_id,
+                        user_id=user_id, filename=filename,
+                    ),
+                    # opusのHTTP 400は形式拒否 (旧統合がopus未対応) で
+                    # 再送しても直らないため、即wavフォールバックへ回す
+                    retryable=lambda e: not (
+                        filename.endswith(".opus")
+                        and is_http_status(e, 400)),
+                )
+            except Exception as e:  # noqa: BLE001
+                if not (filename.endswith(".opus")
+                        and is_http_status(e, 400)):
+                    raise
+                # 統合がopus対応 (0.1.1) より古い可能性が高い。wavで
+                # 送り直す。client_id は新規にする (opus側が万一
+                # 登録されていた場合に冪等キーで弾かれないため)。
+                # 以後の発話は最初からwavにする (毎回400を踏まない)。
+                self._opus_utterance_rejected = True
+                print(
+                    "[voice-bot] opus発話がHTTP 400で拒否されました。"
+                    "統合 voice_bridge が旧版 (0.1.1未満) の可能性が"
+                    "あります。統合を0.1.1以上へ更新してください"
+                    " (更新後はアドオン再起動でopus送信に戻ります)。"
+                    "今回はwavで再送し、以後もwavで送信します",
+                    flush=True)
+                audio, filename = wav, "utterance.wav"
+                client_id = uuid.uuid4().hex
+                utterance_id = await self._with_retry(
+                    "発話送信 (wavフォールバック)",
+                    lambda: self.bridge.post_utterance(
+                        name, seconds, audio, client_id=client_id,
+                        user_id=user_id, filename=filename,
+                    ),
+                )
+                print(f"[voice-bot] 発話を送信しました (id={utterance_id}, "
+                      f"wav {len(audio) / 1024:.1f}KB, "
+                      "opus拒否のためフォールバック)", flush=True)
+                return
             print(f"[voice-bot] 発話を送信しました (id={utterance_id}, "
                   f"{filename.rsplit('.', 1)[-1]} "
                   f"{len(audio) / 1024:.1f}KB)", flush=True)
@@ -962,8 +1165,10 @@ class VoiceBot:
 
     async def post_bridge_event(self, event_type: str,
                                 names: list[str] | None = None,
-                                user_ids: list[str] | None = None) -> None:
+                                user_ids: list[str] | None = None) -> bool:
         """hybrid: 入退室イベントを voice_bridge へ通知する (再試行あり)。
+
+        送信できたら True (呼び出し側のセッション状態更新用)。
 
         joined には表示名 (挨拶用) とユーザーID (VMワーカーの
         許可リストID方式判定用) の両方を送る。名前もIDも無い参加は
@@ -986,18 +1191,20 @@ class VoiceBot:
                 ),
             )
             print(f"[voice-bot] {label}イベントを送信しました", flush=True)
+            return True
         except Exception as e:  # noqa: BLE001
             print(
                 f"[voice-bot] {label}イベント送信エラー (voice_bridge): {e}",
                 flush=True,
             )
+            return False
 
     async def post_joined_event(self, names: list[str] | None = None,
-                                user_ids: list[str] | None = None) -> None:
-        await self.post_bridge_event("joined", names, user_ids)
+                                user_ids: list[str] | None = None) -> bool:
+        return await self.post_bridge_event("joined", names, user_ids)
 
-    async def post_left_event(self) -> None:
-        await self.post_bridge_event("left")
+    async def post_left_event(self) -> bool:
+        return await self.post_bridge_event("left")
 
     async def speak(self, text: str) -> None:
         if self.vc is None or not self.vc.is_connected():
@@ -1038,20 +1245,35 @@ class VoiceBot:
         with self._audio_lock:
             for detector in self.barge_detectors.values():
                 detector.reset()
+        vc = self.vc
         try:
-            self.vc.play(make_ffmpeg_pcm_audio(path), after=_after)
-            try:
-                await asyncio.wait_for(
-                    done.wait(), timeout=PLAYBACK_TIMEOUT_SECONDS
-                )
-            except TimeoutError:
-                print(
-                    "[voice-bot] 再生がタイムアウトしたため停止します",
-                    flush=True,
-                )
+            vc.play(make_ffmpeg_pcm_audio(path), after=_after)
+            deadline = time.monotonic() + PLAYBACK_TIMEOUT_SECONDS
+            while not done.is_set():
+                if not vc.is_connected():
+                    # 切断で完了コールバックが来ないまま再生タスクが
+                    # 長時間塞がらないようにする (再参加後の返答を守る)
+                    print(
+                        "[voice-bot] 再生中にVCが切断されたため"
+                        "再生を中止します",
+                        flush=True,
+                    )
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    print(
+                        "[voice-bot] 再生がタイムアウトしたため停止します",
+                        flush=True,
+                    )
+                    try:
+                        vc.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
                 try:
-                    self.vc.stop()
-                except Exception:  # noqa: BLE001
+                    await asyncio.wait_for(
+                        done.wait(), timeout=min(1.0, remaining))
+                except TimeoutError:
                     pass
             if play_error:
                 # reprだけでは原因が分からなかった (NotImplementedError
@@ -1309,6 +1531,14 @@ class VoiceBot:
                 if self._is_discarded_reply(reply):
                     Path(path).unlink(missing_ok=True)
                     continue
+                # 切断からの再参加待ちの間は再生せず保持する
+                # (未接続のまま play_path に渡すと返答が捨てられる)。
+                # 全員退出・終了時はタスクがキャンセルされて抜ける
+                while self.vc is None or not self.vc.is_connected():
+                    await asyncio.sleep(0.5)
+                if self._is_discarded_reply(reply):
+                    Path(path).unlink(missing_ok=True)
+                    continue
                 self._current_reply = reply
                 # 返答文はログに出さない
                 print(
@@ -1410,8 +1640,9 @@ class VoiceBot:
 
         async def supervise() -> None:
             channel_id = int(bot.cfg.voice_channel_id)
-            backoff = 5
+            guard = bot._reconnect_guard
             while True:
+                delay = ReconnectGuard.BACKOFF_SECONDS[0]
                 try:
                     channel = client.get_channel(
                         channel_id
@@ -1430,14 +1661,15 @@ class VoiceBot:
                         await disconnect_vc()
                         raise
                     bot._listening = True
+                    guard.note_connected(time.monotonic())
                     print(
                         "[voice-bot] 対象VCに参加しました。"
                         "話しかけてください"
                         + (f" (#{channel.name})"
-                           if bot.cfg.debug_log_content else ""),
+                           if bot.cfg.debug_log_content else "")
+                        + f" ({voice_diagnostics(bot.vc)})",
                         flush=True,
                     )
-                    backoff = 5
                     if not bot.greeted:
                         bot.greeted = True
                         await bot.speak("聞こえています。話しかけてください。")
@@ -1446,20 +1678,29 @@ class VoiceBot:
                         and bot.vc.is_connected()
                         and bot._listening
                     ):
+                        guard.note_stable(time.monotonic())
                         await asyncio.sleep(5)
-                    print("[voice-bot] VCから切断されました。再接続します", flush=True)
+                    now = time.monotonic()
+                    lifetime = guard.connection_lifetime(now)
+                    delay = guard.note_disconnect(now)
+                    print(
+                        "[voice-bot] VCから切断されました "
+                        f"(接続 {lifetime or 0:.0f}秒, "
+                        f"{voice_diagnostics(bot.vc)})。"
+                        f"{delay:.0f}秒後に再接続します",
+                        flush=True)
                     await disconnect_vc()
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001
+                    delay = guard.note_join_failure(time.monotonic())
                     print(
                         f"[voice-bot] 接続エラー: {e!r}。"
-                        f"{backoff}秒後に再試行します",
+                        f"{delay:.0f}秒後に再試行します",
                         flush=True,
                     )
                     await disconnect_vc()
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60)
+                await asyncio.sleep(delay)
 
         async def leave_hybrid(post_left: bool = True) -> None:
             """hybrid: 返答ポーリングを止めてVCから退出し、leftを送る。
@@ -1491,20 +1732,30 @@ class VoiceBot:
                         await vc.disconnect()
                     except Exception as e:  # noqa: BLE001
                         print(f"[voice-bot] VC退出エラー: {e!r}", flush=True)
-                if post_left and (was_joined or bot._left_pending):
-                    await bot.post_left_event()
-                    bot._left_pending = False
+                if post_left and (was_joined or bot._left_pending
+                                  or bot._reconnect_guard.session_open):
+                    if await bot.post_left_event():
+                        bot._left_pending = False
+                        bot._reconnect_guard.note_left_posted()
+                    # 送信失敗時はセッションを開いたままにし、次回退出・
+                    # 終了処理で left を送り直す (joined抑制も継続する)
 
         async def supervise_hybrid() -> None:
             """hybrid: 対象VCにBot以外のメンバーがいる間だけ参加する。
 
             voice stateイベントで即時判定し、取りこぼし対策に5秒間隔でも
             再判定する。起動時に既に人がいればそのまま参加する。
+            予期しない切断 (人が残っている) では left/joined を送り直さず
+            セッションと返答タスク・カーソルを保持して再参加する
+            (挨拶ループ防止)。短命接続が続く場合は再参加間隔を伸ばす。
             """
             channel_id = int(bot.cfg.voice_channel_id)
-            backoff = 5
+            guard = bot._reconnect_guard
             announced_waiting = False
+            pending_transient = False
+            retry_not_before = 0.0
             while True:
+                humans = None
                 try:
                     event = bot._state_event()
                     event.clear()
@@ -1523,6 +1774,13 @@ class VoiceBot:
                         and bot.vc.is_connected()
                         and bot._listening
                     )
+                    now = time.monotonic()
+                    if connected:
+                        pending_transient = False
+                        if bot._hybrid_joined:
+                            guard.note_stable(now)
+                    if humans == 0 and not guard.session_open:
+                        retry_not_before = 0.0
                     if bot._hybrid_joined and not connected and humans == 0:
                         # 切断されたまま全員退出していた場合の後始末
                         print(
@@ -1531,15 +1789,52 @@ class VoiceBot:
                         )
                         await leave_hybrid(post_left=True)
                         connected = False
+                        pending_transient = False
+                        retry_not_before = 0.0
+                    elif bot._hybrid_joined and not connected \
+                            and humans > 0 and not pending_transient:
+                        # 予期しない切断: left を送らず、返答タスクと
+                        # カーソルを保持したまま再参加を待つ
+                        lifetime = guard.connection_lifetime(now)
+                        delay = guard.note_disconnect(now)
+                        print(
+                            "[voice-bot] VCから切断されました "
+                            f"(接続 {lifetime or 0:.0f}秒, "
+                            f"{voice_diagnostics(bot.vc)})。"
+                            "left/joinedは送らず"
+                            f"{delay:.0f}秒後に再参加します",
+                            flush=True)
+                        await disconnect_vc()
+                        with bot._audio_lock:
+                            # 切断前の途中発話は持ち越さない
+                            bot.segmenters.clear()
+                            bot.barge_detectors.clear()
+                        pending_transient = True
+                        retry_not_before = now + delay
+                    if pending_transient and guard.transient_expired(now):
+                        # 再参加できない状態が長引いたらセッションを
+                        # 諦めて left を送る (参加中のまま固まらない)
+                        print(
+                            "[voice-bot] 再参加できない状態が"
+                            f"{ReconnectGuard.TRANSIENT_GIVE_UP_SECONDS:.0f}秒"
+                            "続いたため、退出イベントを送って待機に戻ります",
+                            flush=True)
+                        await leave_hybrid(post_left=True)
+                        pending_transient = False
+                        connected = False
+                        retry_not_before = now + guard.current_delay()
                     action = bot.hybrid_action(humans, connected)
+                    if action == "join" and now < retry_not_before:
+                        # バックオフ中: 人の退出は上の判定で拾うため、
+                        # ここでは参加せず短く待って再判定する
+                        try:
+                            await asyncio.wait_for(
+                                event.wait(),
+                                timeout=min(5.0, retry_not_before - now))
+                        except TimeoutError:
+                            pass
+                        continue
                     if action == "join":
-                        if bot._hybrid_joined:
-                            # 予期しない切断からの再参加: 前回分を閉じてから入る
-                            print(
-                                "[voice-bot] VCから切断されました。再参加します",
-                                flush=True,
-                            )
-                            await leave_hybrid(post_left=True)
                         bot.vc = await channel.connect(
                             cls=voice_recv.VoiceRecvClient, self_deaf=False,
                             reconnect=False
@@ -1554,33 +1849,52 @@ class VoiceBot:
                         bot._listening = True
                         bot._hybrid_joined = True
                         announced_waiting = False
-                        backoff = 5
+                        pending_transient = False
+                        retry_not_before = 0.0
+                        guard.note_connected(time.monotonic())
                         print(
                             "[voice-bot] 対象VCにメンバーを検知して"
                             "参加しました。話しかけてください"
                             + (f" (#{channel.name})"
-                               if bot.cfg.debug_log_content else ""),
+                               if bot.cfg.debug_log_content else "")
+                            + f" ({voice_diagnostics(bot.vc)})",
                             flush=True,
                         )
-                        await bot.start_reply_tasks()
-                        bot._left_pending = True
-                        await bot.post_joined_event(
-                            bot.human_names(
-                                channel.members,
-                                bot_id,
-                                bot.cfg.allowed_user_ids,
-                            ),
-                            bot.human_ids(
-                                channel.members,
-                                bot_id,
-                                bot.cfg.allowed_user_ids,
-                            ))
+                        # セッション継続中 (切断からの再参加) はカーソルを
+                        # 保持し、新規参加時だけ古い返答を読み飛ばす
+                        await bot.start_reply_tasks(
+                            reset_cursor=not guard.session_open)
+                        reason = guard.joined_suppression_reason(
+                            time.monotonic())
+                        if reason is not None:
+                            guard.note_joined_suppressed(time.monotonic())
+                            bot._left_pending = True
+                            print(
+                                "[voice-bot] 参加イベント (joined) の送信を"
+                                f"抑制しました ({reason})。挨拶は繰り返しません",
+                                flush=True)
+                        else:
+                            bot._left_pending = True
+                            if await bot.post_joined_event(
+                                    bot.human_names(
+                                        channel.members,
+                                        bot_id,
+                                        bot.cfg.allowed_user_ids,
+                                    ),
+                                    bot.human_ids(
+                                        channel.members,
+                                        bot_id,
+                                        bot.cfg.allowed_user_ids,
+                                    )):
+                                guard.note_joined_posted(time.monotonic())
                     elif action == "leave":
                         print(
                             "[voice-bot] 全員退出したためVCから退出します",
                             flush=True,
                         )
                         await leave_hybrid(post_left=True)
+                        pending_transient = False
+                        retry_not_before = 0.0
                     elif humans == 0 and not announced_waiting:
                         announced_waiting = True
                         print(
@@ -1601,16 +1915,35 @@ class VoiceBot:
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001
+                    now = time.monotonic()
+                    delay = guard.note_join_failure(now)
+                    retry_not_before = now + delay
                     print(
                         f"[voice-bot] hybrid接続エラー: {e!r}。"
-                        f"{backoff}秒後に再試行します",
+                        f"{delay:.0f}秒後に再試行します",
                         flush=True,
                     )
                     if bot.vc is not None and not bot._listening:
-                        # 中途半端な接続を畳む (次回判定で再参加できる)
-                        await leave_hybrid(post_left=bot._hybrid_joined)
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 60)
+                        # 中途半端な接続だけ畳む。セッション (joined済み)
+                        # と返答タスクは保持し、left は送らない。
+                        # 人が退出していれば次回判定で left を送る
+                        await disconnect_vc()
+                        if bot._hybrid_joined and humans:
+                            pending_transient = True
+                    elif bot._hybrid_joined and not (
+                            bot.vc is not None and bot.vc.is_connected()):
+                        if humans:
+                            pending_transient = True
+                    # バックオフ中も人の退出を拾えるよう、寝ずに
+                    # 次回判定へ回る (retry_not_before で参加を抑える)。
+                    # ただし判定自体が失敗し続ける場合の忙回転防止に
+                    # 短く待つ
+                    try:
+                        await asyncio.wait_for(
+                            bot._state_event().wait(),
+                            timeout=delay if humans is None else 1)
+                    except TimeoutError:
+                        pass
 
         @client.event
         async def on_voice_state_update(member, before, after) -> None:
@@ -1654,6 +1987,7 @@ class VoiceBot:
                 bot._tasks.clear()
             if bot.cfg.mode == "hybrid" and (
                 bot._hybrid_joined or bot.vc is not None
+                or bot._reconnect_guard.session_open
             ):
                 await leave_hybrid(post_left=True)
             else:

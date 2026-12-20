@@ -955,3 +955,167 @@ def test_voice_connect_reconnect_single_owner():
 
     src = inspect.getsource(voice_bot)
     assert src.count("reconnect=False") == 2  # supervise / supervise_hybrid
+
+
+def _fake_voice_recv_modules(delay=5000):
+    """discord-ext-voice-recv の最小フェイク (実物は未インストール)。"""
+    import types
+
+    discord_mod = types.ModuleType("discord")
+    ext_mod = types.ModuleType("discord.ext")
+    vr_mod = types.ModuleType("discord.ext.voice_recv")
+    reader_mod = types.ModuleType("discord.ext.voice_recv.reader")
+    opus_mod = types.ModuleType("discord.ext.voice_recv.opus")
+    rtp_mod = types.ModuleType("discord.ext.voice_recv.rtp")
+
+    class UDPKeepAlive:
+        pass
+
+    UDPKeepAlive.delay = delay
+    reader_mod.UDPKeepAlive = UDPKeepAlive
+
+    class PacketDecoder:
+        def _decode_packet(self, packet):
+            return packet
+
+    opus_mod.PacketDecoder = PacketDecoder
+    rtp_mod.OPUS_SILENCE = b"\xf8\xff\xfe"
+    vr_mod.reader = reader_mod
+    vr_mod.opus = opus_mod
+    vr_mod.rtp = rtp_mod
+    ext_mod.voice_recv = vr_mod
+    discord_mod.ext = ext_mod
+    davey_mod = types.ModuleType("davey")
+    davey_mod.MediaType = SimpleNamespace(audio=object())
+    return {
+        "discord": discord_mod,
+        "discord.ext": ext_mod,
+        "discord.ext.voice_recv": vr_mod,
+        "discord.ext.voice_recv.reader": reader_mod,
+        "discord.ext.voice_recv.opus": opus_mod,
+        "discord.ext.voice_recv.rtp": rtp_mod,
+        "davey": davey_mod,
+    }, UDPKeepAlive
+
+
+def test_udp_keepalive_patch_sets_delay_5_seconds():
+    # voice-recv 0.5.2a179 は delay=5000 を time.sleep するため
+    # keepalive が1回しか送られない。5秒へ直ることを確認する
+    fakes, keepalive = _fake_voice_recv_modules(delay=5000)
+    saved = {name: sys.modules.get(name) for name in fakes}
+    sys.modules.update(fakes)
+    try:
+        dave_patch = voice_bot.dave_patch
+        assert dave_patch.check_patch_prerequisites() == []
+        assert dave_patch.apply_udp_keepalive_patch() == 5
+        assert keepalive.delay == 5
+        assert keepalive.delay != 5000
+        # 冪等 (再適用でも5のまま)
+        assert dave_patch.apply_udp_keepalive_patch() == 5
+        assert keepalive.delay == 5
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+def test_reconnect_guard_short_connection_backoff():
+    guard = voice_bot.ReconnectGuard()
+    delays = []
+    now = 1000.0
+    for _ in range(6):
+        guard.note_connected(now)
+        now += 9.0  # 約9秒で切断
+        delays.append(guard.note_disconnect(now))
+        now += delays[-1]
+    assert delays == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0]
+    # 60秒以上安定したらリセットされ、次回切断の待ちは5秒に戻る
+    guard.note_connected(now)
+    assert guard.note_stable(now + 61.0)
+    assert guard.note_disconnect(now + 61.0) == 5.0
+    # 30〜60秒の接続はストリークを伸ばさない
+    guard.note_connected(now + 100.0)
+    assert guard.note_disconnect(now + 140.0) == 5.0
+    assert guard.short_streak == 0
+
+
+def test_reconnect_guard_joined_suppression():
+    guard = voice_bot.ReconnectGuard()
+    assert guard.should_post_joined(0.0)
+    guard.note_joined_posted(0.0)
+    # セッション継続中 (left未送信) は何秒経っても joined を送り直さない
+    assert not guard.should_post_joined(10.0)
+    assert not guard.should_post_joined(3600.0)
+    assert guard.joined_suppression_reason(3600.0)
+    guard.note_left_posted()
+    # left後60秒以内の再参加も抑制、60秒を過ぎたら送る
+    assert not guard.should_post_joined(30.0)
+    guard.note_joined_suppressed(30.0)
+    assert guard.session_open
+    guard.note_left_posted()
+    assert not guard.should_post_joined(89.0)
+    assert guard.should_post_joined(90.0)
+
+
+def test_reconnect_guard_join_failure_and_give_up():
+    guard = voice_bot.ReconnectGuard()
+    guard.note_joined_posted(0.0)
+    guard.note_connected(0.0)
+    assert guard.note_disconnect(9.0) == 5.0
+    assert not guard.transient_expired(100.0)
+    assert guard.note_join_failure(14.0) == 10.0
+    assert guard.note_join_failure(24.0) == 20.0
+    # 切断から180秒で諦める判定になる
+    assert guard.transient_expired(189.0)
+    guard.note_left_posted()
+    assert not guard.session_open
+    assert not guard.transient_expired(1000.0)
+
+
+def test_post_audio_opus_400_falls_back_to_wav(monkeypatch):
+    monkeypatch.setenv("UTTERANCE_FORMAT", "auto")
+    monkeypatch.setattr(
+        voice_bot, "encode_utterance_opus", lambda wav: b"OggS" + b"x" * 32)
+    bot = make_bot()
+    calls = []
+
+    class FakeBridge:
+        async def post_utterance(self, name, seconds, audio, client_id=None,
+                                 user_id=None, filename="utterance.wav"):
+            calls.append((filename, client_id))
+            if filename.endswith(".opus"):
+                raise voice_bot.voice_bridge.VoiceBridgeError(
+                    "POST /voice_bridge/utterance が HTTP 400", status=400)
+            return "99"
+
+    bot.bridge = FakeBridge()
+    pcm = b"\x00\x00" * 48000
+    asyncio.run(bot.post_audio("alice", pcm, 1.0, user_id=12345))
+    # opusは再送せず即wavへ。client_id は新規
+    assert [c[0] for c in calls] == ["utterance.opus", "utterance.wav"]
+    assert calls[0][1] != calls[1][1]
+    assert bot._opus_utterance_rejected
+    # 以後は最初からwav (毎回400を踏まない)
+    calls.clear()
+    asyncio.run(bot.post_audio("alice", pcm, 1.0, user_id=12345))
+    assert [c[0] for c in calls] == ["utterance.wav"]
+
+
+def test_is_http_status_and_voice_diagnostics():
+    err = voice_bot.voice_bridge.VoiceBridgeError("x が HTTP 400", status=400)
+    assert voice_bot.is_http_status(err, 400)
+    assert not voice_bot.is_http_status(err, 502)
+    assert voice_bot.is_http_status(RuntimeError("HTTP 400"), 400)
+    vc = SimpleNamespace(_connection=SimpleNamespace(
+        ws=SimpleNamespace(close_code=1006),
+        dave_session=SimpleNamespace(ready=True),
+        dave_protocol_version=1,
+    ))
+    text = voice_bot.voice_diagnostics(vc)
+    assert "close_code=1006" in text
+    assert "dave_ready=True" in text
+    assert "dave_protocol=1" in text
+    # 内部APIが無くても落ちない
+    assert "close_code=None" in voice_bot.voice_diagnostics(None)

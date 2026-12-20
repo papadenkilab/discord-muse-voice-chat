@@ -1,4 +1,4 @@
-"""DAVE (E2EE) 受信復号モンキーパッチ。spike.py / voice_bot.py 共通。
+"""DAVE (E2EE) 受信復号と UDP keepalive のモンキーパッチ。
 
 2026年3月から Discord 音声は DAVE が必須。送信は discord.py 2.7+ が対応するが、
 受信 (discord-ext-voice-recv) は DAVE 復号をしないため、Opus デコーダへ渡す前に
@@ -17,6 +17,15 @@ import logging
 log = logging.getLogger("dave-patch")
 
 fail_count = 0
+
+# discord-ext-voice-recv 0.5.2a179 の UDPKeepAlive.delay は 5000 で、
+# run() は time.sleep(self.delay) するため、単位がミリ秒のつもりでも
+# 実際は5000秒眠り、UDP keepalive は最初の1回しか送られない。
+# 無発話時にNAT/Discord側で音声セッションが約10秒で落ちる疑いが
+# あるため (実機では未証明)、接続前に5秒間隔へ直す。
+# 既に sleep(5000) に入ったスレッドは起こせないので、必ず
+# VC接続・listen より前に適用すること。
+UDP_KEEPALIVE_DELAY_SECONDS = 5
 
 
 def check_patch_prerequisites() -> list[str]:
@@ -41,11 +50,53 @@ def check_patch_prerequisites() -> list[str]:
             "voice_recv.opus.PacketDecoder._decode_packet がありません "
             "(voice-recv の版が想定と違います)"
         )
+    try:
+        from discord.ext.voice_recv import reader as vr_reader
+    except ImportError as e:
+        problems.append(
+            f"voice_recv.reader が import できません: {e} "
+            "(voice-recv の版が想定と違います)"
+        )
+        return problems
+    keepalive = getattr(vr_reader, "UDPKeepAlive", None)
+    delay = getattr(keepalive, "delay", None)
+    if keepalive is None or isinstance(delay, bool) or \
+            not isinstance(delay, (int, float)):
+        problems.append(
+            "voice_recv.reader.UDPKeepAlive.delay が数値ではありません "
+            "(voice-recv の版が想定と違います)"
+        )
     return problems
 
 
+def apply_udp_keepalive_patch() -> int:
+    """UDPKeepAlive.delay を5秒に直し、適用後の値を返す (冪等)。
+
+    クラス属性を書き換えるので、以後生成される keepalive スレッドは
+    5秒ごとにUDPパケットを送る。既に sleep 中のスレッドには効かない
+    ため、起動時 (接続前) に呼ぶこと。
+    """
+    from discord.ext.voice_recv import reader as vr_reader
+
+    before = vr_reader.UDPKeepAlive.delay
+    vr_reader.UDPKeepAlive.delay = UDP_KEEPALIVE_DELAY_SECONDS
+    if before == UDP_KEEPALIVE_DELAY_SECONDS:
+        log.info(
+            "UDP keepaliveパッチは適用済みです (delay=%s秒)", before)
+    else:
+        log.info(
+            "UDP keepaliveパッチを適用しました (delay %s秒 -> %s秒)",
+            before, UDP_KEEPALIVE_DELAY_SECONDS)
+    return vr_reader.UDPKeepAlive.delay
+
+
 def apply_dave_patch() -> None:
-    """voice-recv のパケット復号に DAVE 復号を差し込む (二重適用しない)。"""
+    """voice-recv のパケット復号に DAVE 復号を差し込む (二重適用しない)。
+
+    UDP keepalive の間隔修正もここで一緒に行う (呼び出し側は接続前に
+    apply_dave_patch() を呼ぶ前提のため、適用漏れを防ぐ)。
+    """
+    apply_udp_keepalive_patch()
     import davey
     from discord.ext.voice_recv import opus as vr_opus
     from discord.ext.voice_recv.rtp import OPUS_SILENCE
