@@ -39,7 +39,7 @@ configuration:
     name: ログ量
     description: quiet（警告・エラーと参加/退出のみ）/ normal（既定、主要イベントと計測。ライブラリのINFOは抑制）/ verbose（ライブラリINFOと詳細診断も出す）。文字起こし内容は debug_log_content が別に制御します。
   duplex_mode:
-    name: duplex試作モード
+    name: duplexモード
     description: duck（既定、再生中の短い発話は相槌として音量を下げ、長ければ割り込み）/ off（従来どおり即停止）。
   duck_volume:
     name: 相槌時の再生音量
@@ -60,5 +60,5 @@ configuration:
     name: フィラー遅延
     description: 発話送信からこの秒数返答再生が始まらなければフィラーを出します（既定2.5）。
   partial_enabled:
-    name: 部分文字起こし（試作）
+    name: 部分文字起こし
     description: 宅内文字起こし時に途中経過を統合へ送り、ワーカーへpushします（既定OFF、記録のみで返答しません）。

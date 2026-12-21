@@ -1,4 +1,4 @@
-"""duplex試作 (反射判定・音量・聞かれた分) の単体テスト。"""
+"""duplex (反射判定・音量・聞かれた分) の単体テスト。"""
 
 import array
 import sys

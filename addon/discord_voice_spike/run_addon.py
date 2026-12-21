@@ -84,7 +84,7 @@ def options_to_env(options: dict) -> dict[str, str]:
         "ECHO_GRACE_SECONDS": str(options.get("echo_grace_seconds", 0.3)),
         "FILLER_ENABLED": "1" if options.get("filler_enabled") else "0",
         "FILLER_DELAY_SECONDS": str(options.get("filler_delay_seconds", 2.5)),
-        # 部分文字起こし (試作、既定OFF)
+        # 部分文字起こし (既定OFF)
         "PARTIAL_ENABLED": "1" if options.get("partial_enabled") else "0",
         "VAD_ENGINE": str(options.get("vad_engine") or "silero").strip(),
         "UTTERANCE_FORMAT": str(

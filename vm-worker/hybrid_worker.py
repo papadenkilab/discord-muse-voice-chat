@@ -43,8 +43,8 @@ VMからはDiscord VCへUDP音声送信できないため、耳と口は宅内HA
   (環境変数 RELAY_BRIDGE_TOKEN 推奨) で直接接続する。
   HA定型即答 (センサー読み取り) は relay では無効になる。
 
-任意でWebSocket経路 (ws_client.py、既定無効) も併用できる:
-ws_enabled=true で HA統合の wss://<ha>/api/voice_bridge/ws へ
+WebSocket経路 (ws_client.py、既定有効。ws_enabled=false で無効化) も併用する:
+HA統合の wss://<ha>/api/voice_bridge/ws へ
 ワーカーから接続する (向きはhttpsと同じ。TLSはHAの証明書)。
 認証はHA長期アクセストークン、または実トークンを持たない
 surrogate環境では https経路で統合から取得する短命・単回使用
@@ -431,11 +431,12 @@ class Config:
             or _read_token_file(
                 pick("RELAY_TOKEN_FILE", "relay_token_file"),
                 "relay_token_file"))
-        # WebSocket経路 (ws_client.py、試作)。既定無効。ワーカーから
+        # WebSocket経路 (ws_client.py)。既定有効 (旧統合ではhttpsへ
+        # フォールバック)。ワーカーから
         # HA統合 wss://<ha>/api/voice_bridge/ws へ接続する。認証は
         # HA長期アクセストークン (ws_token で上書き可)。ws_url 未指定
         # 時は ha_base_url から導出する
-        self.ws_enabled = pick_bool("WS_ENABLED", "ws_enabled", False)
+        self.ws_enabled = pick_bool("WS_ENABLED", "ws_enabled", True)
         self.ws_url = pick("WS_URL", "ws_url", "")[:500]
         self.ws_token = (
             os.environ.get("WS_TOKEN", "").strip()
@@ -1208,7 +1209,7 @@ def append_history(path: Path, speaker: str, text: str, reply: str,
 
 def mark_history_interrupted(path: Path, utterance_id,
                              heard_text: str) -> bool:
-    """割り込み時: 履歴の返答を「聞かれた分」に差し替える (duplex試作)。
+    """割り込み時: 履歴の返答を「聞かれた分」に差し替える。
 
     utterance_id が一致する直近レコードの reply を heard_text にし、
     interrupted / reply_full を残す。見つからなければ False。
@@ -2790,7 +2791,7 @@ class HybridWorker:
         # updated_at だけが進んでも、退出からの経過はここで測れる
         self._state_active: bool | None = None
         self._active_changed_at: str | None = None
-        # WebSocket経路 (ws_client.py、試作)。受信フレームはWSスレッド
+        # WebSocket経路 (ws_client.py)。受信フレームはWSスレッド
         # からキューへ入れるだけにし、処理は poll_once で行う。
         # アイテムIDは統合ストアの実IDなのでhttpsポーリングとの
         # 重複は処理済み集合で吸収される
@@ -4004,7 +4005,7 @@ class HybridWorker:
         self._current_posted = False
         event_type = str(item.get("type") or "")
         if event_type == "heard":
-            # duplex試作: 割り込みで聞かれた分だけ履歴へ反映する
+            # duplex: 割り込みで聞かれた分だけ履歴へ反映する
             payload = item.get("payload") \
                 if isinstance(item.get("payload"), dict) else {}
             heard_text = str(payload.get("heard_text")

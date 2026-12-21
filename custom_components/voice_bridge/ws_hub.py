@@ -1,6 +1,6 @@
 """WebSocket hub for the voice_bridge integration (pure logic, no HA).
 
-Direction (corrected prototype): the HA integration is the WebSocket
+Direction: the HA integration is the WebSocket
 *server* at ``/api/voice_bridge/ws`` -- reached by the VM worker as
 ``wss://<ha-host>/api/voice_bridge/ws`` so HA's own https certificate
 provides TLS.  The worker connects out (it already reaches HA over

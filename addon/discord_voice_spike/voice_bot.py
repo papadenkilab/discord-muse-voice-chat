@@ -381,7 +381,7 @@ class FfmpegPcmReader:
         self._lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._closed = False
-        # duplex試作: 相槌duck用の再生音量 (1.0=通常)。read側で適用
+        # duplex: 相槌duck用の再生音量 (1.0=通常)。read側で適用
         self.volume = 1.0
 
     def set_volume(self, volume: float) -> None:
@@ -571,8 +571,8 @@ class Config:
         self.barge_in_enabled = os.environ.get(
             "BARGE_IN_ENABLED", ""
         ).strip().lower() not in ("0", "false", "no", "off")
-        # duplex試作 (ローカル): 再生中の発話を相槌duck/割り込みcancelに
-        # 段階判定する。off で従来どおり即停止。試作のため既定 duck
+        # duplex: 再生中の発話を相槌duck/割り込みcancelに
+        # 段階判定する。off で従来どおり即停止。既定 duck
         self.duplex_mode = (
             os.environ.get("DUPLEX_MODE", "duck").strip().lower() or "duck"
         )
@@ -590,7 +590,7 @@ class Config:
         # 相槌フィラー事前合成キャッシュ (既定OFF、opt-in)
         self.filler_enabled = env_flag("FILLER_ENABLED")
         self.filler_delay_seconds = max(0.0, _env_float("FILLER_DELAY_SECONDS", 2.5))
-        # 部分文字起こし (試作、既定OFF): 宅内STT時に途中経過を
+        # 部分文字起こし (既定OFF): 宅内STT時に途中経過を
         # transcript_partial イベントとして統合へ送り、統合が
         # ワーカーへWS pushする (ワーカーは記録のみ)
         self.partial_enabled = env_flag("PARTIAL_ENABLED")
@@ -672,7 +672,7 @@ class VoiceBot:
         self.playing = False
         self._playback_started_at: float | None = None
         self._barge_triggered = False
-        # duplex試作: 反射層 (判定器・ducked_by・聞かれた分) とフィラー
+        # duplex: 反射層 (判定器・ducked_by・聞かれた分) とフィラー
         self._reflex = reflex.ReflexLayer(
             echo_guard_factor=cfg.echo_guard_factor,
             grace=cfg.echo_grace_seconds,

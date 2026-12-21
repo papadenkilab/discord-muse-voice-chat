@@ -219,7 +219,16 @@ SenseVoice のモデル取得に失敗した場合は、自動で whisper に切
 | `irodori_precision` | `f32` | 合成精度。AVX-512なしCPUでは `f32`、ありでは `int8` が速い |
 | `reply_echo_transcript` | `false` | 復唱返答。外部送信の注意は上記参照 |
 | `debug_log_content` | `false` | 話者名・文字起こし・返答文をログに出す（デバッグ用）。既定はメタ情報のみ |
+| `log_level` | `normal` | ログ量。`quiet`（警告・エラーと参加/退出のみ）/ `normal`（主要イベントと計測、ライブラリINFOは抑制）/ `verbose`（ライブラリINFOと詳細診断も出す） |
 | `barge_in_enabled` | `true` | 割り込み発話対応。`false` で従来の半二重（再生中は録音を捨てる） |
+| `duplex_mode` | `duck` | 相槌と割り込みの段階判定。`duck`（再生中の短い発話は音量を下げ、長く続けば割り込み）/ `off`（従来どおり発話開始で即停止） |
+| `duck_volume` | `0.3` | 相槌判定中の再生音量（0〜1） |
+| `barge_in_seconds` | `0.8` | 再生中の発話がこの秒数続いたら割り込みとして停止・破棄する |
+| `echo_guard_factor` | `1.25` | スピーカー前提のエコーガード。再生中は割り込み判定閾値をこの倍率に上げる |
+| `echo_grace_seconds` | `0.3` | 再生開始直後のこの秒数は割り込み判定しない |
+| `filler_enabled` | `false` | 相槌フィラーの事前合成キャッシュ（opt-in）。返答待ちが続いたら再生する |
+| `filler_delay_seconds` | `2.5` | フィラーを再生するまでの返答待ち秒数 |
+| `partial_enabled` | `false` | 部分文字起こし送信（opt-in、宅内STT時のみ）。長文発話の途中経過を送る。ワーカーは現時点では記録のみ |
 | `vad_engine` | `silero` | 発話判定。`silero`（学習済みモデル同梱、小さい声・ノイズに強い）/ `energy`（従来の音量しきい値） |
 | `vad_silence_seconds` | `0` | 無音確定秒数。`0` で自動（silero: 0.3秒 / energy: 0.45秒）。文中で切れすぎる場合は `0.45` 等に上げる。`0.2` に下げると発話終了検知が0.1秒早くなるが文中の短い間で切れやすくなる |
 | `record_seconds` | `15` | spike モードの録音秒数 |

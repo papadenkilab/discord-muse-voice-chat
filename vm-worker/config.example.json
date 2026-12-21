@@ -9,7 +9,7 @@
   "relay_base_url": "http://127.0.0.1:8765",
   "relay_token": "",
   "relay_token_file": "",
-  "ws_enabled": false,
+  "ws_enabled": true,
   "ws_token": "",
   "ws_token_file": "",
   "allowed_speakers": [],
